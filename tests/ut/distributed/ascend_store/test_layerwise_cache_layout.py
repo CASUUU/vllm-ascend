@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
@@ -218,6 +219,65 @@ def test_pp_stage_uses_global_independent_layers():
     assert layout.layers == (4, 5, 6, 7)
     assert layout.independent_layers == [6]
     assert layout.prefetch_layer_map == {5: (4,), 7: (5,)}
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "value_heads"),
+    [
+        pytest.param(40, 32, id="qwen3.5-and-qwen3.6-35b-a3b"),
+        pytest.param(60, 64, id="qwen3.5-397b-a17b"),
+    ],
+)
+def test_qwen35_moe_prefill_rotates_attention_and_gdn(num_layers, value_heads):
+    # Each decoder group has three GDN layers followed by one full-attention layer.
+    attention = [f"model.layers.{i}.self_attn.attn" for i in range(3, num_layers, 4)]
+    gdn = [f"model.layers.{i}.linear_attn" for i in range(num_layers) if i % 4 != 3]
+    draft = "model.mtp.0.self_attn.attn"
+    full = FullAttentionSpec(block_size=384, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.bfloat16)
+    state = LegacyMambaSpec(
+        block_size=384,
+        shapes=((3, (2 * 16 + value_heads) * 128), (value_heads, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        mamba_cache_mode="align",
+    )
+    groups = [KVCacheGroupSpec(attention + [draft], full), KVCacheGroupSpec(gdn, state)]
+    config = _native_config(groups)
+    runtime = _runtime(num_layers, 3, model_type="qwen3_5_moe_text")
+    probe = plan_layerwise_cache_reuse(_native_config(groups, num_blocks=1), runtime)
+    layout = plan_layerwise_cache_reuse(config, runtime)
+    assert probe is not None
+    assert layout is not None
+    assert layout.reused_cache_names == set(attention + gdn[1:])
+    assert layout.draft_entry_names == {draft}
+    assert layout.prefetch_layer_map[5] == (1,)
+    assert layout.prefetch_layer_map[15] == (3,)
+    offsets = {name: tensor.offset for tensor in layout.kv_cache_tensors for name in tensor.layers}
+    assert offsets[gdn[1]] == offsets[gdn[4]] != offsets[gdn[0]]
+    assert offsets[attention[0]] == offsets[attention[3]] != offsets[draft]
+    assert layout.kv_cache_tensors[0].size == config.num_blocks * probe.kv_cache_tensors[0].size
+    assert layout.kv_cache_tensors[0].size < sum(t.size for t in config.kv_cache_tensors)
+    assert plan_layerwise_cache_reuse(config, _runtime(num_layers, None, "qwen3_5_moe_text")) is None
+    with pytest.raises(ValueError, match="requires the memcache backend"):
+        plan_layerwise_cache_reuse(config, _runtime(num_layers, 3, "qwen3_5_moe_text", backend="mooncake"))
+
+    checkpointed = replace(state, num_prefill_checkpoint_blocks=1)
+    config = _native_config([KVCacheGroupSpec(gdn, checkpointed)])
+    with pytest.raises(NotImplementedError, match="unsupported state semantics"):
+        plan_layerwise_cache_reuse(config, runtime)
+
+
+def test_qwen35_moe_does_not_rotate_other_state_layouts():
+    names = [f"model.layers.{i}.linear_attn" for i in range(3)]
+    state = LegacyMambaSpec(
+        block_size=2, shapes=((4,), (8,)), dtypes=(torch.int8, torch.float32), mamba_cache_mode="align"
+    )
+    runtime = _runtime(3, 1, model_type="qwen3_5_moe_text")
+    for spec in (
+        state,
+        replace(state, mamba_type=MambaAttentionBackendEnum.GDN_ATTN, shapes=((4,),), dtypes=(torch.int8,)),
+    ):
+        assert plan_layerwise_cache_reuse(_native_config([KVCacheGroupSpec(names, spec)]), runtime) is None
 
 
 @pytest.mark.parametrize("num_buffers", [None, 6])

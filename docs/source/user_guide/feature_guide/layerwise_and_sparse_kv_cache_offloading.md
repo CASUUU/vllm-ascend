@@ -22,6 +22,7 @@ configurations.
 | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md) | `glm5_next_text` | MemCache or Mooncake Store |
 | [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | `deepseek_v4` | MemCache or Mooncake Store. For Mooncake Store, use PP=PCP=1. |
 | [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | `deepseek_v4` | MemCache |
+| [Qwen3.6-35B-A3B](../../tutorials/models/Qwen3.6-35B-A3B.md), Qwen3.5-35B-A3B and [Qwen3.5-397B-A17B](../../tutorials/models/Qwen3.5-397B-A17B.md) | `qwen3_5_moe_text` | MemCache |
 | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md) (Qwen4Exp) | `qwen4_exp` or `qwen4_exp_text` | MemCache or Mooncake Store |
 
 ### Sparse Decode Offload
@@ -203,6 +204,20 @@ Decode keeps its active KV cache in NPU memory.
 | `layerwise_prefetch_layers` | Positive integer that sets how many layers ahead AscendStore submits KV loads. For shared-buffer Prefill offload, the default is `min(layerwise_num_shared_buffers, 8)`. |
 | `layerwise_independent_layers` | Model layer indices that keep dedicated buffers. Defaults to `[0]`. Set to `"all"` to give each layer a dedicated buffer. |
 
+For Qwen3.5 and Qwen3.6 MoE, each group of four decoder layers contains
+three Gated DeltaNet (GDN) layers and one full-attention layer. Prefill can
+reuse buffers for full-attention K/V and both GDN state tensors (convolution
+history and recurrent state). Layer 0 stays resident by default. MTP draft
+layers always stay resident.
+
+On A3, start with the model's PD deployment and use the layerwise push
+configuration above. Keep the TP and DP settings for each role. Set
+`VLLM_KV_CACHE_LAYOUT=HND` and enable prefix caching on both roles.
+GDN reuse requires `align` mode with zero Prefill checkpoint blocks.
+For an initial check, use eager Prefill and set both
+`layerwise_num_shared_buffers` and `layerwise_prefetch_layers` to `3`
+on the Prefill MemCache connector. Use the layerwise proxy in Section 4.
+
 For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
 and recurrent state, and compressed indexer K/V. The uncompressed indexer,
 PLE, hidden-state, independent-layer, and draft model caches remain in NPU
@@ -214,6 +229,14 @@ The following log confirms that buffer reuse is enabled:
 ```output
 Layerwise reuse uses one ...-byte device backing; independent layers=...
 ```
+
+To check reuse on A3, compare two runs with the same weights, topology and
+request sequence. For the baseline, omit only `layerwise_num_shared_buffers`.
+Use a fresh cache namespace for each run. Send a long prompt spanning several
+cache blocks through the proxy, then repeat it and change only the suffix.
+Compare greedy output token IDs and check the Prefill logs for successful
+external cache loads on the repeated prefix. Compare KV capacity at the same
+memory budget, since the engine can use freed memory for additional blocks.
 
 ## 3. Sparse KV Cache Offload on Decode {: #3-sparse-kv-cache-offload-on-decode }
 
