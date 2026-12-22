@@ -1,0 +1,8 @@
+pr: 1
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore now rejects asymmetric GQA transfers that would leave KV
+      heads out of the shared cache. Choose TP sizes where the larger size
+      is an integer multiple of the smaller one, such as TP2 and TP6 for
+      a model with 12 KV heads.
