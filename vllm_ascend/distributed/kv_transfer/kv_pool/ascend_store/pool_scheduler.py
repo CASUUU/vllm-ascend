@@ -489,10 +489,9 @@ class BaseKVPoolScheduler(ABC):
 
     def _offload_limit(self, request: Request) -> int | None:
         limit = get_max_offload_tokens(getattr(request, "kv_transfer_params", None))
-        if limit is not None and self.layerwise_offload:
-            # Reused layers restore their live state from the previous step.
-            logger.warning_once("Ignoring max_offload_tokens because layer reuse requires KV snapshots")
-            return None
+        if limit is not None and self.use_layerwise:
+            # Guard callers that bypass frontend request validation.
+            raise ValueError("AscendStore does not support max_offload_tokens with use_layerwise=True")
         return limit
 
     def _process_new_request(

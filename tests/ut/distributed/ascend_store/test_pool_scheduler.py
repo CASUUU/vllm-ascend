@@ -31,6 +31,7 @@ import pytest
 import torch
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.exceptions import VLLMValidationError
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
@@ -82,6 +83,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
     LookupKeyClient,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.patch.platform import patch_ascend_store_request as admission
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -1332,7 +1334,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 later = scheduler._build_req_meta(tracker, request, None, tokens, False)
                 self.assertEqual(later is None, expected < 48)
 
-    def test_offload_limit_preserves_load_and_mandatory_reuse_snapshots(self):
+    def test_offload_limit_preserves_load(self):
         config = self._make_config()
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         request = SimpleNamespace(
@@ -1343,8 +1345,26 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(meta.load_spec.kvpool_cached_tokens, 31)
         self.assertFalse(meta.can_save)
         self.assertEqual(scheduler._request_trackers["r"].max_offload_tokens, 0)
-        scheduler.layerwise_offload = True
-        self.assertIsNone(scheduler._offload_limit(request))
+
+    def test_layerwise_rejects_offload_limit_before_scheduling(self):
+        config = self._make_config()
+        processor = SimpleNamespace(vllm_config=config)
+        for buffers in (None, 2):
+            extra = {"use_layerwise": True}
+            if buffers is not None:
+                extra["layerwise_num_shared_buffers"] = buffers
+            config.kv_transfer_config = SimpleNamespace(
+                kv_connector="AscendStoreConnector", kv_role="kv_producer", kv_connector_extra_config=extra
+            )
+            with patch.object(admission, "_original_validate_params", return_value=True):
+                for limit in (0, 4096):
+                    with self.subTest(buffers=buffers, limit=limit):
+                        params = SamplingParams(extra_args={"kv_transfer_params": {"max_offload_tokens": limit}})
+                        with self.assertRaisesRegex(VLLMValidationError, "max_offload_tokens"):
+                            admission._validate_params(processor, params, ("generate",))
+                self.assertTrue(admission._validate_params(processor, SamplingParams(), ("generate",)))
+                extra["use_layerwise"] = False
+                self.assertTrue(admission._validate_params(processor, params, ("generate",)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_new_request_uses_full_mrv2_reprefill_range(self, mock_client_cls):

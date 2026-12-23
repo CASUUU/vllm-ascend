@@ -1631,7 +1631,7 @@ Set `kv_transfer_params.max_offload_tokens` on a request to keep a reusable pref
 
 The limit counts tokens from the start of the request across prefill and decode. Regular writes round down to complete transfer blocks. With 16-token blocks, a limit of 100 allows 96 tokens. Hybrid checkpoints and their attention proofs must each fit within the limit. Set the limit to `0` to skip writes while still allowing lookups and loads. Omit the field for the usual write policy. Negative values, booleans and strings are ignored with a warning.
 
-Layerwise offload with reused layer buffers requires snapshots for the next computation step. In that mode AscendStore warns and ignores the limit, including `0`.
+AscendStore rejects requests that set a valid limit, including `0`, when `use_layerwise=true`. This applies with or without shared layer buffers. Reused buffers require KV snapshots for the next computation step. Omit the field to continue using layerwise transfer, or set `use_layerwise=false` to enforce a write limit.
 
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
 
