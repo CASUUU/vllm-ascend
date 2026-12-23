@@ -3,6 +3,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -486,6 +487,14 @@ class BaseKVPoolScheduler(ABC):
             meta.token_ids = request.all_token_ids[start : end + self.num_hash_lookahead_tokens]
         return meta
 
+    def _offload_limit(self, request: Request) -> int | None:
+        limit = get_max_offload_tokens(getattr(request, "kv_transfer_params", None))
+        if limit is not None and self.layerwise_offload:
+            # Reused layers restore their live state from the previous step.
+            logger.warning_once("Ignoring max_offload_tokens because layer reuse requires KV snapshots")
+            return None
+        return limit
+
     def _process_new_request(
         self,
         request: Request,
@@ -514,6 +523,7 @@ class BaseKVPoolScheduler(ABC):
             # `scheduled_new_reqs` carries NewRequestData, not the original
             # vLLM Request. Use the retained request, which owns session_id.
             session_id=getattr(request_real, "session_id", None),
+            max_offload_tokens=self._offload_limit(request_real),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids_by_group,
             num_saved_tokens=self._floor_to_cache_transfer_granularity(writeback_start),
@@ -557,6 +567,7 @@ class BaseKVPoolScheduler(ABC):
         request_tracker = RequestTracker(
             req_id=req_id,
             session_id=getattr(request_real, "session_id", None),
+            max_offload_tokens=self._offload_limit(request_real),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=new_block_ids_by_group,
             num_saved_tokens=0,
@@ -657,6 +668,7 @@ class BaseKVPoolScheduler(ABC):
         request_tracker = RequestTracker(
             req_id=request_id,
             session_id=getattr(request, "session_id", None),
+            max_offload_tokens=self._offload_limit(request),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids,
             num_saved_tokens=0,
@@ -823,6 +835,7 @@ class BaseKVPoolScheduler(ABC):
                 if group in coord.mamba_group_ids
                 and block != NULL_BLOCK_ID
                 and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
+                and (tracker.max_offload_tokens is None or boundary <= tracker.max_offload_tokens)
             ]
             if not accepted:
                 continue
@@ -838,6 +851,7 @@ class BaseKVPoolScheduler(ABC):
                     block_hashes=list(request[0].block_hashes),
                     num_prompt_tokens=tracker.num_prompt_tokens,
                     completed_token_len=tracker.token_len,
+                    max_offload_tokens=tracker.max_offload_tokens,
                 )
                 meta.add_request(req_meta)
                 save_metas[req_id] = req_meta
@@ -972,6 +986,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
+            if req_meta.max_offload_tokens is not None and not req_meta.token_len_chunk and not req_meta.boundary_puts:
+                req_meta.can_save = False
+                return
         self._in_flight_save_blocks.retain(
             req_meta,
             self._block_pool,
@@ -1010,6 +1027,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         prompt_tokens = req_meta.num_prompt_tokens
         completed = req_meta.completed_token_len
         assert prompt_tokens is not None and completed is not None
+        if req_meta.max_offload_tokens is not None:
+            completed = min(completed, req_meta.max_offload_tokens)
         hash_block_size = coord.hash_block_size
         # Core drops the Mamba checkpoint whenever EAGLE block drop is on,
         # whichever groups carry the eagle flag.
@@ -1064,6 +1083,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         assert tracker.prefill_end_tokens is not None
         if boundary_tokens > tracker.prefill_end_tokens:
             return False
+        if tracker.max_offload_tokens is not None and boundary_tokens > tracker.max_offload_tokens:
+            return False
 
         coord = self.cache_coordinator
         assert coord is not None
@@ -1084,6 +1105,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             block_hashes=list(request.block_hashes),
             num_prompt_tokens=request.num_prompt_tokens,
             completed_token_len=request.num_computed_tokens,
+            max_offload_tokens=tracker.max_offload_tokens,
             boundary_puts=mamba_puts,
         )
         req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]

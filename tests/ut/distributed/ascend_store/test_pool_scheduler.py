@@ -1303,6 +1303,49 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(scheduler._unfinished_requests["r1"], (request, [[20, 21]]))
         self.assertEqual(scheduler._request_trackers["r1"].allocated_block_ids_by_group, [[20, 21]])
 
+    def test_offload_limit_caps_writes_across_chunks_and_request_id_reuse(self):
+        config = self._make_config()
+        config.kv_events_config = MagicMock(enable_kv_cache_events=True)
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        tokens = list(range(64))
+        new = SimpleNamespace(
+            req_id="r", num_computed_tokens=0, block_ids=[1, 2, 3, 4], prompt_token_ids=tokens, prefill_token_ids=tokens
+        )
+        output = SimpleNamespace(num_scheduled_tokens={"r": 48})
+        for limit, expected in [(0, 0), (15, 0), (16, 16), (35, 32), (False, 48), (-1, 48), ("16", 48), (None, 48)]:
+            with self.subTest(limit=limit):
+                request = SimpleNamespace(
+                    kv_transfer_params={} if limit is None else {"max_offload_tokens": limit},
+                    block_hashes=[b"a", b"b", b"c", b"d"],
+                )
+                scheduler._unfinished_requests["r"] = (request, [[]])
+                meta = scheduler._process_new_request(new, output, False)
+                tracker = scheduler._request_trackers["r"]
+                self.assertEqual(tracker.token_len, 48)
+                self.assertEqual(tracker.num_saved_tokens, expected)
+                if expected:
+                    self.assertEqual(meta.save_end_token, expected)
+                    self.assertEqual(meta.token_ids, tokens[:expected])
+                else:
+                    self.assertIsNone(meta)
+                tracker.token_len = 64
+                later = scheduler._build_req_meta(tracker, request, None, tokens, False)
+                self.assertEqual(later is None, expected < 48)
+
+    def test_offload_limit_preserves_load_and_mandatory_reuse_snapshots(self):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = SimpleNamespace(
+            kv_transfer_params={"max_offload_tokens": 0}, prompt_token_ids=list(range(32)), block_hashes=[b"a", b"b"]
+        )
+        scheduler.load_specs["r"] = LoadSpec(0, 31, can_load=True)
+        meta = scheduler._process_async_load_request("r", request, [[1, 2]])
+        self.assertEqual(meta.load_spec.kvpool_cached_tokens, 31)
+        self.assertFalse(meta.can_save)
+        self.assertEqual(scheduler._request_trackers["r"].max_offload_tokens, 0)
+        scheduler.layerwise_offload = True
+        self.assertIsNone(scheduler._offload_limit(request))
+
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_new_request_uses_full_mrv2_reprefill_range(self, mock_client_cls):
         config = self._make_config()

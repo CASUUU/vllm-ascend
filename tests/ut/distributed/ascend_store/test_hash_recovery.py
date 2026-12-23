@@ -310,7 +310,9 @@ def finishing_tail():
     scheduler.grouped_block_size = [16, 16]
     scheduler.cacheable_group_ids = [0, 1]
     scheduler.num_mamba_speculative_blocks_by_group = {1: 1}
-    scheduler._request_trackers = {"tail": SimpleNamespace(prefill_end_tokens=65, num_prompt_tokens=65)}
+    scheduler._request_trackers = {
+        "tail": SimpleNamespace(prefill_end_tokens=65, num_prompt_tokens=65, max_offload_tokens=None)
+    }
     scheduler._finished_partial_tail_metas = {}
     scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(2)
     scheduler._block_pool = SimpleNamespace(blocks=list(range(100)), touch=Mock(), free_blocks=Mock())
@@ -321,6 +323,19 @@ def finishing_tail():
         block_hashes=[bytes([i]) for i in range(16)],
     )
     return scheduler, request
+
+
+@pytest.mark.parametrize("limit,expected", [(43, []), (44, [(1, 50, 44)]), (48, [(0, 3, 48), (1, 50, 44)])])
+def test_offload_limit_checks_checkpoint_and_proof_separately(finishing_tail, limit, expected):
+    scheduler, request = finishing_tail
+    scheduler._request_trackers["tail"].max_offload_tokens = limit
+    scheduler.cache_coordinator.eagle_proof_margin_by_group = {0: 4}
+    scheduler.register_finished_partial_tail(request, ([1, 2, 3, 4], [50]), [(1, 50, 44)])
+    if expected:
+        assert scheduler._finished_partial_tail_metas["tail"].boundary_puts == expected
+    else:
+        assert not scheduler._finished_partial_tail_metas
+        scheduler._block_pool.touch.assert_not_called()
 
 
 @pytest.mark.parametrize("partial_hits", [False, True])
@@ -407,13 +422,15 @@ def test_core_boundary_offload_is_not_positional_recurrent_table(partial_hits):
         enable_partial_hash_hits=partial_hits,
     )
     scheduler.can_put = True
-    scheduler._request_trackers = {"r": SimpleNamespace(prefill_end_tokens=12, num_prompt_tokens=12, token_len=12)}
+    scheduler._request_trackers = {
+        "r": SimpleNamespace(prefill_end_tokens=12, num_prompt_tokens=12, token_len=12, max_offload_tokens=8)
+    }
     scheduler._unfinished_requests = {"r": (SimpleNamespace(block_hashes=[b"a", b"b", b"c"]), None)}
     scheduler._finished_partial_tail_metas = {}
     scheduler._partial_tail_non_mamba_puts = lambda req: []
     tables = {"r": ([1], [2])}
     state = KVConnectorBlockState(
-        req_ids={"r"}, resolve_block_ids=tables.__getitem__, boundary_state_offloads={"r": [(1, 9, 8)]}
+        req_ids={"r"}, resolve_block_ids=tables.__getitem__, boundary_state_offloads={"r": [(1, 9, 8), (1, 10, 12)]}
     )
     meta = metadata.AscendConnectorMetadata(preempted_req_ids=set())
     if state.boundary_state_offloads:
