@@ -41,6 +41,7 @@ class RequestTracker:
     session_id: str | None
 
     token_len: int
+    max_offload_tokens: int | None
 
     # The block ids that has been allocated so far, grouped by KV cache group.
     # NOTE: allocated blocks could be more than the number of tokens.
@@ -92,10 +93,12 @@ class RequestTracker:
         block_sizes: list[int] | None = None,
         partial_tail_sent: bool = False,
         session_id: str | None = None,
+        max_offload_tokens: int | None = None,
     ) -> None:
         self.req_id = req_id
         self.session_id = session_id
         self.token_len = token_len
+        self.max_offload_tokens = max_offload_tokens
         self.num_mamba_speculative_blocks_by_group = num_mamba_speculative_blocks_by_group
         block_ids = allocated_block_ids_by_group
         if block_ids is None:
@@ -182,12 +185,18 @@ class RequestTracker:
     ) -> SaveDecision:
         """Compute one step's save boundaries without advancing request state."""
         target_token_len = self.token_len
-        discard = discard_partial_chunks or enable_partial_hash_hits
+        # A load-only job still needs the original chunk length to recover
+        # the last prompt token. Limit only the range offered for storage.
+        limit = self.max_offload_tokens
+        if can_load and not allow_save_with_load:
+            limit = None
+        discard = discard_partial_chunks or enable_partial_hash_hits or limit is not None
         chunk_boundary = (
             cdiv(self.num_saved_tokens + 1, cache_transfer_granularity) * cache_transfer_granularity if discard else 0
         )
+        save_len = min(target_token_len, limit) if limit is not None else target_token_len
         num_tokens_to_save = (
-            target_token_len // cache_transfer_granularity * cache_transfer_granularity if discard else target_token_len
+            save_len // cache_transfer_granularity * cache_transfer_granularity if discard else save_len
         )
         hash_block_size = hash_block_size or cache_transfer_granularity
         assert cache_transfer_granularity % hash_block_size == 0
@@ -201,9 +210,11 @@ class RequestTracker:
         )
         # Draft tokens may cross a page before its request hash is committed.
         if full_block_count > available_full_block_count:
-            num_tokens_to_save = available_full_block_count * cache_transfer_granularity
-        if self.last_block_gva is not None and (
-            target_token_len % cache_transfer_granularity != 0 or boundary_without_hash
+            num_tokens_to_save = min(num_tokens_to_save, available_full_block_count * cache_transfer_granularity)
+        if (
+            limit is None
+            and self.last_block_gva is not None
+            and (target_token_len % cache_transfer_granularity != 0 or boundary_without_hash)
         ):
             partial_block_index = (
                 full_block_count if target_token_len % cache_transfer_granularity != 0 else full_block_count - 1
@@ -216,6 +227,7 @@ class RequestTracker:
         prefill_end = self.prefill_end_tokens or self.num_prompt_tokens or target_token_len
         publish_partial_tail = (
             enable_partial_hash_hits
+            and limit != 0
             and not skip_save
             and not self.partial_tail_sent
             and target_token_len >= prefill_end
@@ -228,7 +240,7 @@ class RequestTracker:
         )
         # Reuse snapshots and synchronous layerwise steps can load a hit prefix
         # and save the newly computed suffix in the same step.
-        if can_load and not save_partial_block and not allow_save_with_load:
+        if limit == 0 or (can_load and not save_partial_block and not allow_save_with_load):
             skip_save = True
         return SaveDecision(
             target_token_len=target_token_len,

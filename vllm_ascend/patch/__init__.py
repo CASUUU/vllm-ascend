@@ -126,6 +126,13 @@
 #       engine-core plugin interfaces, or equivalent dynamic intra-decoder DP
 #       load balancing that vllm-ascend can use without monkey-patching.
 #
+# ** File: platform/patch_ascend_store_request.py **
+# Target: InputProcessor._validate_params.
+# Why: Layerwise AscendStore cannot guarantee a write cap with live KV snapshots.
+# How: Reject capped layerwise requests before scheduling, leaving other connectors alone.
+# Related PR: https://github.com/vllm-project/vllm/pull/68529 (bulk MooncakeStore).
+# Future plan: Move validation into a connector request hook when upstream provides one.
+#
 # ** 5a. File: platform/patch_engine_core.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core`

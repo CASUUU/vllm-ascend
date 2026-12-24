@@ -89,6 +89,7 @@ from unittest.mock import patch
 import pytest
 import regex as re
 from vllm import SamplingParams
+from vllm.exceptions import VLLMValidationError
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -1593,6 +1594,14 @@ def run(backend: str, use_layerwise: bool) -> None:
     attempts: list[dict[str, Any]] = []
     for attempt in range(1, PERF_ATTEMPTS + 1):
         with _leg(True, backend, use_layerwise, tier_ssd, case) as runner:
+            if use_layerwise and attempt == 1:
+                # The uncapped accuracy run below must still work on the same engine.
+                with pytest.raises(VLLMValidationError, match="max_offload_tokens"):
+                    runner.model.generate(
+                        [{"prompt_token_ids": [1, 2]}],
+                        SamplingParams(max_tokens=1, extra_args={"kv_transfer_params": {"max_offload_tokens": 0}}),
+                        use_tqdm=False,
+                    )
             a_state: dict[str, Any] = {}
             a_state["shapes"] = _engine_pool_shapes(runner)
             print(

@@ -1621,6 +1621,18 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 ## Reference
 
+### Limit writes for one request
+
+Set `kv_transfer_params.max_offload_tokens` on a request to keep a reusable prefix in AscendStore and avoid writing the rest. For example, include this field in a completion request to store at most the first 4096 tokens.
+
+```json
+{"kv_transfer_params": {"max_offload_tokens": 4096}}
+```
+
+The limit counts tokens from the start of the request across prefill and decode. Regular writes round down to complete transfer blocks. With 16-token blocks, a limit of 100 allows 96 tokens. Hybrid checkpoints and their attention proofs must each fit within the limit. Set the limit to `0` to skip writes while still allowing lookups and loads. Omit the field for the usual write policy. Negative values, booleans and strings are ignored with a warning.
+
+AscendStore rejects requests that set a valid limit, including `0`, when `use_layerwise=true`. This applies with or without shared layer buffers. Reused buffers require KV snapshots for the next computation step. Omit the field to continue using layerwise transfer, or set `use_layerwise=false` to enforce a write limit.
+
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
 
 | `Parameter` | Type | Default | Required | Value Range | Description |

@@ -1,0 +1,7 @@
+pr: 2
+entries:
+  - category: feature
+    text: >-
+      AscendStore users can set `kv_transfer_params.max_offload_tokens` per request to limit the prefix written to the KV pool.
+      Set it to zero to skip writes while keeping lookups and loads enabled.
+      Layerwise mode rejects requests that specify a valid limit, including zero. Omit the field in this mode.

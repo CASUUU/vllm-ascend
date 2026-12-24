@@ -31,6 +31,7 @@ import pytest
 import torch
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.exceptions import VLLMValidationError
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
@@ -82,6 +83,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
     LookupKeyClient,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.patch.platform import patch_ascend_store_request as admission
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -1320,6 +1322,85 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertTrue(meta.requests[0].load_spec.can_load)
         self.assertEqual(scheduler._unfinished_requests["r1"], (request, [[20, 21]]))
         self.assertEqual(scheduler._request_trackers["r1"].allocated_block_ids_by_group, [[20, 21]])
+
+    def test_offload_limit_caps_writes_across_chunks_and_request_id_reuse(self):
+        config = self._make_config()
+        config.kv_events_config = MagicMock(enable_kv_cache_events=True)
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        tokens = list(range(64))
+        new = SimpleNamespace(
+            req_id="r", num_computed_tokens=0, block_ids=[1, 2, 3, 4], prompt_token_ids=tokens, prefill_token_ids=tokens
+        )
+        output = SimpleNamespace(num_scheduled_tokens={"r": 48})
+        for limit, expected in [(0, 0), (15, 0), (16, 16), (35, 32), (False, 48), (-1, 48), ("16", 48), (None, 48)]:
+            with self.subTest(limit=limit):
+                request = SimpleNamespace(
+                    kv_transfer_params={} if limit is None else {"max_offload_tokens": limit},
+                    block_hashes=[b"a", b"b", b"c", b"d"],
+                )
+                scheduler._unfinished_requests["r"] = (request, [[]])
+                meta = scheduler._process_new_request(new, output, False)
+                tracker = scheduler._request_trackers["r"]
+                self.assertEqual(tracker.token_len, 48)
+                self.assertEqual(tracker.num_saved_tokens, expected)
+                if expected:
+                    self.assertEqual(meta.save_end_token, expected)
+                    self.assertEqual(meta.token_ids, tokens[:expected])
+                else:
+                    self.assertIsNone(meta)
+                tracker.token_len = 64
+                later = scheduler._build_req_meta(tracker, request, None, tokens, False)
+                self.assertEqual(later is None, expected < 48)
+
+    def test_offload_limit_preserves_load(self):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = SimpleNamespace(
+            kv_transfer_params={"max_offload_tokens": 0}, prompt_token_ids=list(range(32)), block_hashes=[b"a", b"b"]
+        )
+        scheduler.load_specs["r"] = LoadSpec(0, 31, can_load=True)
+        meta = scheduler._process_async_load_request("r", request, [[1, 2]])
+        self.assertEqual(meta.load_spec.kvpool_cached_tokens, 31)
+        self.assertFalse(meta.can_save)
+        self.assertEqual(scheduler._request_trackers["r"].max_offload_tokens, 0)
+
+    def test_layerwise_cap_rejected_in_later_multi_connector_child(self):
+        bulk = {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": False}}
+        layerwise = {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": True}}
+        config = self._make_config()
+        config.kv_transfer_config = SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"connectors": [bulk, layerwise]},
+        )
+        processor = SimpleNamespace(vllm_config=config)
+        with patch.object(admission, "_original_validate_params", return_value=True):
+            for limit in (0, 4096):
+                params = SamplingParams(extra_args={"kv_transfer_params": {"max_offload_tokens": limit}})
+                with self.assertRaisesRegex(VLLMValidationError, "max_offload_tokens"):
+                    admission._validate_params(processor, params, ("generate",))
+            config.kv_transfer_config.kv_connector_extra_config["connectors"] = [bulk, bulk]
+            self.assertTrue(admission._validate_params(processor, params, ("generate",)))
+
+    def test_layerwise_rejects_offload_limit_before_scheduling(self):
+        config = self._make_config()
+        processor = SimpleNamespace(vllm_config=config)
+        for buffers in (None, 2):
+            extra = {"use_layerwise": True}
+            if buffers is not None:
+                extra["layerwise_num_shared_buffers"] = buffers
+            config.kv_transfer_config = SimpleNamespace(
+                kv_connector="AscendStoreConnector", kv_role="kv_producer", kv_connector_extra_config=extra
+            )
+            with patch.object(admission, "_original_validate_params", return_value=True):
+                for limit in (0, 4096):
+                    with self.subTest(buffers=buffers, limit=limit):
+                        params = SamplingParams(extra_args={"kv_transfer_params": {"max_offload_tokens": limit}})
+                        with self.assertRaisesRegex(VLLMValidationError, "max_offload_tokens"):
+                            admission._validate_params(processor, params, ("generate",))
+                self.assertTrue(admission._validate_params(processor, SamplingParams(), ("generate",)))
+                extra["use_layerwise"] = False
+                self.assertTrue(admission._validate_params(processor, params, ("generate",)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_new_request_uses_full_mrv2_reprefill_range(self, mock_client_cls):

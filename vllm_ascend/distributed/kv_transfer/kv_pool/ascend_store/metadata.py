@@ -221,6 +221,7 @@ class ReqMeta:
     store_job_id: int | None = None
     boundary_puts: list[BoundaryPut] | None = None
     completed_token_len: int | None = None
+    max_offload_tokens: int | None = None
     publish_partial_tail: bool = False
     transfer: RequestTransferState = field(default_factory=RequestTransferState)
 
@@ -253,6 +254,7 @@ class ReqMeta:
         session_id: str | None = None,
         transfer: RequestTransferState | None = None,
         *,
+        max_offload_tokens: int | None = None,
         draft_key_suffixes: list[int | str] | None = None,
         published_prompt_end: int = 0,
         store_tp: int | None = None,
@@ -291,6 +293,7 @@ class ReqMeta:
         self.store_job_id = store_job_id
         self.boundary_puts = boundary_puts
         self.completed_token_len = completed_token_len
+        self.max_offload_tokens = max_offload_tokens
         self.publish_partial_tail = publish_partial_tail
         self.last_block_gva = last_block_gva
         self.partial_block_index = partial_block_index
@@ -409,6 +412,7 @@ class ReqMeta:
             kv_cache_group_ids=list(range(len(tracker.allocated_block_ids_by_group))),
             publish_partial_tail=decision.publish_partial_tail,
             completed_token_len=decision.target_token_len,
+            max_offload_tokens=tracker.max_offload_tokens,
         )
 
 
