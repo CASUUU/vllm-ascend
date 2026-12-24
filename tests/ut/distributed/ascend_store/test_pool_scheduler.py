@@ -1346,6 +1346,24 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertFalse(meta.can_save)
         self.assertEqual(scheduler._request_trackers["r"].max_offload_tokens, 0)
 
+    def test_layerwise_cap_rejected_in_later_multi_connector_child(self):
+        bulk = {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": False}}
+        layerwise = {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": True}}
+        config = self._make_config()
+        config.kv_transfer_config = SimpleNamespace(
+            kv_connector="MultiConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"connectors": [bulk, layerwise]},
+        )
+        processor = SimpleNamespace(vllm_config=config)
+        with patch.object(admission, "_original_validate_params", return_value=True):
+            for limit in (0, 4096):
+                params = SamplingParams(extra_args={"kv_transfer_params": {"max_offload_tokens": limit}})
+                with self.assertRaisesRegex(VLLMValidationError, "max_offload_tokens"):
+                    admission._validate_params(processor, params, ("generate",))
+            config.kv_transfer_config.kv_connector_extra_config["connectors"] = [bulk, bulk]
+            self.assertTrue(admission._validate_params(processor, params, ("generate",)))
+
     def test_layerwise_rejects_offload_limit_before_scheduling(self):
         config = self._make_config()
         processor = SimpleNamespace(vllm_config=config)
