@@ -561,7 +561,6 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
     ) -> ReqMeta | None:
         # Reused buffers must save every step; otherwise only explicit
         # save_decode_cache keeps Decode increments.
-        req_tuple = self._unfinished_requests.get(req_id)
         num_computed_tokens = cached_reqs.num_computed_tokens[i]
         request_tracker = self._request_trackers.get(req_id)
         if request_tracker is None:
@@ -570,6 +569,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         is_decoding = num_computed_tokens >= prefill_end_tokens
         if is_decoding and not self.save_decode_cache and not self.layerwise_offload:
             return None
+        req_tuple = self._unfinished_requests.get(req_id)
         num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
         if req_tuple:
             request = req_tuple[0]
@@ -703,18 +703,6 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         if self.can_put:
             for i, req_id in enumerate(cached_reqs.req_ids):
                 new_block_ids = cached_reqs.new_block_ids[i]
-                # A decode block is normally allocated before the step that
-                # fills it. Decode offload must therefore inspect boundary
-                # steps even when this tick allocated no new block.
-                if (
-                    not new_block_ids
-                    and not self.tp_mismatch
-                    and not self.shared_pool_enabled
-                    and not self.layerwise_offload
-                    and not self.save_decode_cache
-                    and not self.enable_partial_hash_hits
-                ):
-                    continue
                 if req_id in self._preempted_req_ids:
                     if not new_block_ids:
                         continue
@@ -727,6 +715,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                         force_skip_save,
                     )
                 else:
+                    # Chunked prefill can fill a block allocated in an earlier
+                    # step. Let the running request's token progress decide SAVE.
                     req_meta = self._process_running_cached_request(
                         new_block_ids,
                         req_id,

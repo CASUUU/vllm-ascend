@@ -1043,7 +1043,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         return_value={"prefix_groups": [0], "target_groups": [0], "stateful": False},
     )
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_shared_pool_publishes_chunk_without_a_new_allocation(self, mock_client_cls, mock_groups):
+    def test_prefill_publishes_chunk_without_a_new_allocation(self, mock_client_cls, mock_groups):
         for shared in (False, True):
             with self.subTest(shared=shared):
                 extra = {"store_tp_size": 4, "cache_prefix": "weights-v1"} if shared else {}
@@ -1054,13 +1054,38 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 # completes another block without allocating a new one.
                 scheduler._request_trackers["r1"].allocated_block_ids_by_group = [[1, 2, 3, 4]]
                 meta = self._build_connector_meta(scheduler, self._make_running_chunk_output(None))
-                if not shared:
-                    self.assertEqual(meta.requests, [])
-                    continue
                 self.assertEqual(len(meta.requests), 1)
                 self.assertEqual(meta.requests[0].save_start_token, 16)
                 self.assertEqual(meta.requests[0].save_end_token, 32)
                 self.assertFalse(meta.requests[0].is_last_chunk)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_prefill_fills_existing_tail_block(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        self._set_running_chunk(scheduler)
+        request = scheduler._unfinished_requests["r1"][0]
+        tracker = scheduler._request_trackers["r1"]
+        tracker.allocated_block_ids = [1, 2, 3, 4]
+        tracker.num_saved_tokens = 48
+        tracker.token_len = 60
+        tracker.token_ids = list(range(60))
+
+        # Leave one slot free in the last block, then fill it without allocating.
+        request.num_computed_tokens = 60
+        output = self._make_running_chunk_output(None, 60)
+        output.num_scheduled_tokens["r1"] = 3
+        self.assertEqual(self._build_connector_meta(scheduler, output).requests, [])
+        self.assertEqual(tracker.num_saved_tokens, 48)
+
+        request.num_computed_tokens = 63
+        output = self._make_running_chunk_output(None, 63)
+        output.num_scheduled_tokens["r1"] = 1
+        (save,) = self._build_connector_meta(scheduler, output).requests
+        self.assertTrue(save.can_save)
+        self.assertTrue(save.is_last_chunk)
+        self.assertEqual((save.save_start_token, save.save_end_token), (48, 64))
+        self.assertEqual(save.token_ids, list(range(48, 64)))
 
     def _build_connector_meta(self, scheduler, output, **kwargs):
         # Core offers current tables lazily after allocation, including updates
