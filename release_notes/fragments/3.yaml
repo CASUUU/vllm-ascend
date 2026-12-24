@@ -1,0 +1,7 @@
+pr: 3
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore now saves the last full KV cache block when chunked prefill
+      finishes in an already allocated block with `save_decode_cache=false`.
+      Later requests can reuse the full cached prefix.
