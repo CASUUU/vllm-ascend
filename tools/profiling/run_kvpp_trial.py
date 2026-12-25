@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 from statistics import mean, median
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 MODES = ("full", "active", "auto")
@@ -129,11 +130,52 @@ def diagnose(llm, case, sampling_params):
     return [compare_runs(runs[0], run) for run in runs[1:]]
 
 
+def paired_child(execute, stage, mode, size):
+    """Replay one fixed workload sequence from a freshly initialized engine per mode."""
+    if stage == "gate":
+        workloads = [(12, 384, 32)] * 3 + [(1, 256, 32), (4, 384, 32)]
+    else:
+        workloads = [(1, 384, 16)]
+        if size == 64:
+            workloads.extend((c, 384, 96) for c in (1, 2, 4, 8, 12, 15))
+    results = []
+    for c, length, output in workloads:
+        inputs = prompts(c, length)
+        rounds, outputs = [], []
+        if stage == "speed":
+            for _ in range(4):
+                tokens, rate, _ = execute(mode, inputs, output, False)
+                outputs.append(tokens)
+                rounds.append(rate)
+        tokens, _, stats = execute(mode, inputs, output, True)
+        outputs.append(tokens)
+        if stage == "gate":
+            require(stats["cold"], "Missing cold forward")
+        else:
+            stats.update(tps=median(rounds[1:]), rounds=rounds[1:])
+        results.append(dict(blocks=size, concurrency=c, output=output, outputs=outputs, stats=stats))
+    return results
+
+
+def check_pair(reference, candidate, mode):
+    for index, (ref, test) in enumerate(zip(reference, candidate, strict=True)):
+        label = f"{mode} case={index} C={ref['concurrency']}"
+        require(ref["stats"]["trace"] == test["stats"]["trace"], f"Forward or physical table mismatch: {label}")
+        for run, (expected, tokens) in enumerate(zip(ref["outputs"], test["outputs"], strict=True)):
+            check_tokens(
+                expected,
+                tokens,
+                mode=f"{label} run={run}",
+                blocks=ref["blocks"],
+                profile=run == len(ref["outputs"]) - 1,
+            )
+
+
 def run_child(args):
     # Keep vLLM and device initialization out of the parent and spawned imports.
     from vllm import LLM, SamplingParams
 
-    prefix = args.stage == "prefix"
+    prefix = args.stage in ("prefix", "shared")
     size = args.blocks
     llm = LLM(
         model=args.model,
@@ -164,6 +206,9 @@ def run_child(args):
         require(
             len(layouts) == 2 and layouts[0] == layouts[1] and tuple(layouts[0][:2]) == (size, 3), "Unexpected layout"
         )
+        trace = profile and args.stage in ("gate", "speed", "shared")
+        if trace:
+            llm.collective_rpc("kvpp_trial_start_trace")
         params = SamplingParams(temperature=0, max_tokens=output, ignore_eos=True)
         start = perf_counter()
         answers = llm.generate(inputs, params, use_tqdm=False)
@@ -171,9 +216,23 @@ def run_child(args):
         tokens = [list(answer.outputs[0].token_ids) for answer in answers]
         require(len(tokens) == len(inputs) and all(len(t) == output for t in tokens), "Incomplete output")
         summary = report(llm.collective_rpc("kvpp_trial_report"), mode, layouts[0]) if profile else {}
+        if trace:
+            traces = llm.collective_rpc("kvpp_trial_trace")
+            require(len(traces) == 2 and traces[0] and traces[0] == traces[1], "Inconsistent rank traces")
+            summary["trace"] = traces[0]
         check_tokens(expected, tokens, mode=mode, blocks=size, profile=profile)
         return tokens, len(tokens) * output / seconds, summary
 
+    if args.stage in ("gate", "speed"):
+        return paired_child(execute, args.stage, args.mode, size)
+    if args.stage == "shared":
+        inputs = prompts(2, 384, True)
+        results = []
+        for batch, length in ((inputs[:1], 8), (inputs, 16)):
+            tokens, _, stats = execute(args.mode, batch, length, True)
+            results.append(dict(blocks=size, concurrency=len(batch), outputs=[tokens], stats=stats))
+        require(results[-1]["stats"]["shared"], "No shared physical prefix observed")
+        return results
     if prefix:
         inputs = prompts(2, 384, True)
         shared = False
@@ -261,12 +320,84 @@ def summarize(records):
     )
 
 
+def launch(args, stage, blocks, path, mode="full", label=None):
+    label = label or path.stem
+    print("Starting", label, flush=True)
+    with (args.out / f"{label}.log").open("w") as log:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "tools.profiling.run_kvpp_trial",
+                "--model",
+                args.model,
+                "--stage",
+                stage,
+                "--blocks",
+                str(blocks),
+                "--mode",
+                mode,
+                "--out",
+                str(path),
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            timeout=3600,
+        )
+    require(proc.returncode == 0, f"STOP {label}, inspect local log before retrying")
+    return json.loads(path.read_text())
+
+
+def paired(args):
+    """Keep synthetic tokens and block tables only for local comparisons, outside summary JSON."""
+    records = []
+    for stage, blocks in [
+        ("gate", 64),
+        ("shared", 64),
+        ("speed", 4096),
+        ("speed", 64),
+        ("speed", 256),
+        ("speed", 1024),
+    ]:
+        modes = (
+            ["full", "repeat", "validate", "active", "auto"]
+            if stage != "speed"
+            else ["full", "repeat", "active", "auto"]
+        )
+        cases = {}
+        for label in modes:
+            mode = "full" if label == "repeat" else label
+            with TemporaryDirectory(dir=args.out) as tmp:
+                rows = launch(args, stage, blocks, Path(tmp) / "trial.json", mode, f"{stage}-{blocks}-{label}")
+            if label != "full":
+                check_pair(cases["full"], rows, label)
+            cases[label] = rows
+            print(f"PASS {stage} blocks={blocks} {label}", flush=True)
+        if stage != "speed":
+            continue
+        batch = []
+        for i, ref in enumerate(cases["full"]):
+            row = {key: ref[key] for key in ("blocks", "concurrency", "output")}
+            for label in modes:
+                row[label] = {k: v for k, v in cases[label][i]["stats"].items() if k != "trace"}
+            batch.append(row)
+        (args.out / f"paired-{blocks}.json").write_text(json.dumps(batch, indent=2))
+        records.extend(batch)
+    summarize(records)
+    print("4096 full repeat tps delta %", round(100 * (records[0]["repeat"]["tps"] / records[0]["full"]["tps"] - 1), 2))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--diagnose", action="store_true", help="Isolate C12 full replay differences, no timing runs")
-    parser.add_argument("--stage", choices=["prefix", "run", *DIAGNOSTICS], help=argparse.SUPPRESS)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--diagnose", action="store_true", help="Isolate C12 full replay differences, no timing runs")
+    group.add_argument("--paired", action="store_true", help="Compare identical run ordinals across fresh engines")
+    parser.add_argument("--mode", choices=[*MODES, "validate"], default="full", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--stage", choices=["prefix", "run", "gate", "shared", "speed", *DIAGNOSTICS], help=argparse.SUPPRESS
+    )
     parser.add_argument("--blocks", type=int, default=64, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.stage:
@@ -275,6 +406,9 @@ def main():
         return
     require((Path(args.model) / "config.json").is_file(), "Need a local weight directory")
     args.out.mkdir(parents=True, exist_ok=False)
+    if args.paired:
+        paired(args)
+        return
     records = []
     stages = (
         [(case, 64) for case in DIAGNOSTICS]
@@ -283,28 +417,7 @@ def main():
     )
     for stage, blocks in stages:
         path = args.out / f"{stage}-{blocks}.json"
-        print("Starting", path.stem, flush=True)
-        with path.with_suffix(".log").open("w") as log:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "tools.profiling.run_kvpp_trial",
-                    "--model",
-                    args.model,
-                    "--stage",
-                    stage,
-                    "--blocks",
-                    str(blocks),
-                    "--out",
-                    str(path),
-                ],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=3600,
-            )
-        require(proc.returncode == 0, f"STOP {path.stem}, inspect local log before retrying")
-        rows = json.loads(path.read_text())
+        rows = launch(args, stage, blocks, path)
         if args.diagnose:
             diff = next((r for r in rows if r["requests"]), None)
             counts = "/".join(str(r["requests"]) for r in rows)

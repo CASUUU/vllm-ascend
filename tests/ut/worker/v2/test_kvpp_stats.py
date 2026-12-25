@@ -6,11 +6,19 @@ import numpy as np
 import torch
 
 from tools.profiling.kvpp_trial import copy_blocks, planes, validation_target
-from tools.profiling.run_kvpp_trial import check_tokens, compare_runs, report
+from tools.profiling.run_kvpp_trial import check_pair, check_tokens, compare_runs, report
 from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block_ids
 
 
 class TestKVPPStats(TestCase):
+    def test_paired_runs_match_by_ordinal_and_physical_row_order(self):
+        reference = [dict(blocks=64, concurrency=1, stats={"trace": [[[3, 1]]]}, outputs=[[[2]], [[4]]])]
+        check_pair(reference, reference, "repeat")
+        with self.assertRaisesRegex(RuntimeError, "physical table mismatch"):
+            check_pair(reference, [dict(reference[0], stats={"trace": [[[1, 3]]]})], "active")
+        with self.assertRaisesRegex(RuntimeError, "Token mismatch.*run=1"):
+            check_pair(reference, [dict(reference[0], outputs=[[[2]], [[2]]])], "active")
+
     def test_replay_counts_changed_requests_without_counting_cascades(self):
         first = ([[1, 2], [3, 4]], [([128], [0, 1], [5])], [[0.4, 0.5], [0.01, 0.3]])
         other = ([[1, 2], [6, 7]], [([128], [0, 1], [6])], [[0.4, 0.5], [0.02, 0.3]])

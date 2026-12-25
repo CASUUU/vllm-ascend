@@ -134,11 +134,18 @@ class TrialTransport:
         if result is None or ids is None:
             raise ValueError("Invalid history table")
         if self.trace is not None:
+            history = batch.num_computed_tokens_np[:n]
+            offsets = batch.query_start_loc_np[: n + 1]
+            # Include pending writes, preserving row order and logical block positions.
+            lengths = history + offsets[1:] - offsets[:-1]
+            counts = (lengths + self.block_size - 1) // self.block_size
+            rows = tables[0][:n, : int(counts.max(initial=0))].cpu().numpy()
             self.trace.append(
                 (
-                    batch.num_computed_tokens_np[:n].tolist(),
-                    batch.query_start_loc_np[: n + 1].tolist(),
+                    history.tolist(),
+                    offsets.tolist(),
                     ids,
+                    [row[: int(count)].tolist() for row, count in zip(rows, counts, strict=True)],
                 )
             )
         selected = bool(ids) and self.mode != "full" and (self.mode != "auto" or len(ids) / self.capacity < 0.30)
@@ -226,6 +233,7 @@ class TrialWorker:
         trial.mode = mode
         trial.profile = profile
         trial.samples.clear()
+        trial.trace = None
         runtime.scheduler.transport = trial.original if mode == "full" else trial
         runtime.batch_probe = None if mode == "full" and not profile else trial.prepare
         return trial.capacity, len(trial.views), sum(trial.widths.values())
@@ -248,3 +256,6 @@ class TrialWorker:
 
     def kvpp_trial_trace(self):
         return self._kvpp_trial.trace
+
+    def kvpp_trial_start_trace(self):
+        self._kvpp_trial.trace = []
