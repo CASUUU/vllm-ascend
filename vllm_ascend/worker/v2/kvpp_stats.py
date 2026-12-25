@@ -2,8 +2,31 @@
 """Host-side diagnostics for a single full-attention KVPP group."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import numpy as np
+
+
+@dataclass
+class BroadcastStats:
+    """Rank-local payload and elapsed microseconds for one measured forward."""
+
+    active: int
+    capacity: int
+    calls: int = 0
+    payload: int = 0
+    broadcast_us: float = 0.0
+    host_wait_us: float = 0.0
+
+    def add(self, payload: int, broadcast_us: float, host_wait_us: float) -> None:
+        self.calls += 1
+        self.payload += payload
+        self.broadcast_us += broadcast_us
+        self.host_wait_us += host_wait_us
+
+    @property
+    def active_bytes(self) -> float:
+        return self.payload * self.active / self.capacity
 
 
 def count_history_blocks(

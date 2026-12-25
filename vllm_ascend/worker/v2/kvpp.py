@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from time import perf_counter_ns
 from typing import Any
 
 import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
+from vllm.logger import logger
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import (
@@ -14,6 +16,7 @@ from vllm_ascend.core.kv_cache_placement import (
 )
 from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
 from vllm_ascend.distributed.parallel_state import get_kvpp_group
+from vllm_ascend.worker.v2.kvpp_stats import BroadcastStats
 
 
 def _uses_layerwise_store(transfer: Any) -> bool:
@@ -103,7 +106,8 @@ class KVPPScheduler:
         self.attention_layer_names = attention_layer_names
         self._has_history = False
         self._next_attention_layer_index = 0
-        self._prefetch_future: Future[None] | None = None
+        self.stats: BroadcastStats | None = None
+        self._prefetch_future: Future[tuple[int, float] | None] | None = None
         self._npu_device_id = torch.npu.current_device()
         self._kv_transfer_stream = torch.npu.Stream()
         self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvpp-prefetch")
@@ -119,11 +123,13 @@ class KVPPScheduler:
         cache_ready.record(torch.npu.current_stream())
         self._prefetch_future = self._prefetch_executor.submit(self.run_layer_prefetch, layer_name, cache_ready)
 
-    def run_layer_prefetch(self, layer_name: str, cache_ready: Any) -> None:
+    def run_layer_prefetch(self, layer_name: str, cache_ready: Any) -> tuple[int, float] | None:
         torch.npu.set_device(self._npu_device_id)
         if self.layerwise:
             get_kv_transfer_group().wait_for_layer_load_ready(layer_name)
-        self.transport.prefetch(layer_name, cache_ready, self._kv_transfer_stream)
+        if self.stats is not None:
+            return self.transport.prefetch(layer_name, cache_ready, self._kv_transfer_stream, measure=True)
+        return self.transport.prefetch(layer_name, cache_ready, self._kv_transfer_stream)
 
     def wait_for_layer(self, layer_name: str) -> None:
         if not self._has_history:
@@ -131,12 +137,30 @@ class KVPPScheduler:
         if self.layerwise and self._prefetch_future is None:
             self.start_layer_prefetch(layer_name)
         assert self._prefetch_future is not None
-        self._prefetch_future.result()
+        if self.stats is None:
+            self._prefetch_future.result()
+        else:
+            start = perf_counter_ns()
+            result = self._prefetch_future.result()
+            wait_us = (perf_counter_ns() - start) / 1000
+            if result is not None:
+                self.stats.add(*result, wait_us)
         self._prefetch_future = None
         self._next_attention_layer_index += 1
         if self._next_attention_layer_index < len(self.attention_layer_names):
             self.start_layer_prefetch(self.attention_layer_names[self._next_attention_layer_index])
 
     def complete_forward(self) -> None:
+        stats, self.stats = self.stats, None
+        if stats is not None:
+            logger.debug(
+                "KVPP_COMM calls=%d expected=%d bytes=%d active_bytes=%.3f broadcast_us=%.3f host_wait_us=%.3f",
+                stats.calls,
+                len(self.attention_layer_names) if self._has_history else 0,
+                stats.payload,
+                stats.active_bytes,
+                stats.broadcast_us,
+                stats.host_wait_us,
+            )
         self._has_history = False
         self._next_attention_layer_index = 0

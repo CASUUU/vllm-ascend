@@ -57,7 +57,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks
+from vllm_ascend.worker.v2.kvpp_stats import BroadcastStats, count_history_blocks
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32
 
@@ -565,12 +565,12 @@ class AscendModelState(DefaultModelState):
 
     def _log_kvpp_activity(
         self, batch: AscendInputBatch, tables: tuple[torch.Tensor, ...], config: KVCacheConfig
-    ) -> None:
+    ) -> BroadcastStats | None:
         n = batch.num_reqs
         if not n or self.pcp_manager is not None or len(tables) != 1 or len(config.kv_cache_groups) != 1:
-            return
+            return None
         if dist.get_rank() != 0:
-            return
+            return None
         capacity = config.num_blocks
         block_size = config.kv_cache_groups[0].block_size
         # Diagnostic only. A single blocking D2H read can perturb scheduling.
@@ -579,7 +579,7 @@ class AscendModelState(DefaultModelState):
         )
         if sample is None:
             logger.debug("KVPP_ACTIVE invalid")
-            return
+            return None
         active, refs = sample
         prefills = np.count_nonzero(batch.is_prefilling_np[:n])
         phase = "decode" if not prefills else "prefill" if prefills == n else "mixed"
@@ -593,6 +593,7 @@ class AscendModelState(DefaultModelState):
             refs,
             active / capacity,
         )
+        return BroadcastStats(active, capacity)
 
     def prepare_attn(
         self,
@@ -658,7 +659,7 @@ class AscendModelState(DefaultModelState):
                 and not for_capture
                 and not input_batch.is_dummy
             ):
-                self._log_kvpp_activity(input_batch, block_tables, kv_cache_config)
+                self.kvpp_runtime.scheduler.stats = self._log_kvpp_activity(input_batch, block_tables, kv_cache_config)
             self.kvpp_runtime.prepare_forward(
                 not self.kvpp_is_dummy_run
                 and bool(np.any(history_batch.num_computed_tokens_np[: history_batch.num_reqs] > 0))
