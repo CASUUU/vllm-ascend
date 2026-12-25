@@ -11,6 +11,7 @@ from statistics import mean, median
 from time import perf_counter
 
 MODES = ("full", "active", "auto")
+DIAGNOSTICS = ("profile", "plain", "sync", "zero", "off", "margin", "replay")
 
 
 def prompts(count, length, shared=False):
@@ -73,6 +74,61 @@ def report(peers, mode, layout):
     )
 
 
+def compare_runs(first, other):
+    """Report only first differences per request, without token values or physical IDs."""
+    tokens, trace, margins = first
+    current, steps, scores = other
+    changes = []
+    for row, (left, right) in enumerate(zip(tokens, current, strict=True)):
+        for pos, (a, b) in enumerate(zip(left, right, strict=True)):
+            if a != b:
+                changes.append((pos, row))
+                break
+    result = {"requests": len(changes)}
+    if trace:
+        result["schedule_shape_same"] = [step[:2] for step in trace] == [step[:2] for step in steps]
+        result["block_sets_same"] = [step[2] for step in trace] == [step[2] for step in steps]
+    if changes:
+        pos, row = min(changes)
+        result.update(request=row, step=pos)
+        if margins:
+            result["gaps"] = [margins[row][pos], scores[row][pos]]
+    return result
+
+
+def diagnose(llm, case, sampling_params):
+    """Compare fresh C12 full baselines, or replay the original preceding C1/C4 workload."""
+    runs = []
+    profile = case not in ("plain", "off")
+    for _ in range(3):
+        if case != "off":
+            layouts = llm.collective_rpc("kvpp_trial_mode", args=("full", profile))
+            if profile:
+                llm.collective_rpc("kvpp_trial_diagnose", args=(case,))
+        params = sampling_params(
+            temperature=0, max_tokens=32, ignore_eos=True, logprobs=2 if case == "margin" else None
+        )
+        outputs = llm.generate(prompts(12, 384), params, use_tqdm=False)
+        tokens = [list(answer.outputs[0].token_ids) for answer in outputs]
+        require(len(tokens) == 12 and all(len(row) == 32 for row in tokens), "Incomplete C12 diagnostic")
+        trace = []
+        if profile:
+            report(llm.collective_rpc("kvpp_trial_report"), "full", layouts[0])
+            traces = llm.collective_rpc("kvpp_trial_trace")
+            require(len(traces) == 2 and traces[0] and traces[0] == traces[1], "Inconsistent rank traces")
+            trace = traces[0]
+        margins = []
+        if case == "margin":
+            for answer in outputs:
+                gaps = []
+                for candidates in answer.outputs[0].logprobs:
+                    top = sorted((v.logprob for v in candidates.values()), reverse=True)
+                    gaps.append(round(top[0] - top[1], 7) if len(top) > 1 else None)
+                margins.append(gaps)
+        runs.append((tokens, trace, margins))
+    return [compare_runs(runs[0], run) for run in runs[1:]]
+
+
 def run_child(args):
     # Keep vLLM and device initialization out of the parent and spawned imports.
     from vllm import LLM, SamplingParams
@@ -96,9 +152,12 @@ def run_child(args):
         enable_chunked_prefill=True,
         gpu_memory_utilization=0.8,
         seed=42,
-        additional_config={"enable_kvpp": True},
+        additional_config={"enable_kvpp": args.stage != "off"},
         worker_extension_cls="tools.profiling.kvpp_trial.TrialWorker",
     )
+
+    if args.stage in DIAGNOSTICS and args.stage != "replay":
+        return diagnose(llm, args.stage, SamplingParams)
 
     def execute(mode, inputs, output, profile, expected=None):
         layouts = llm.collective_rpc("kvpp_trial_mode", args=(mode, profile))
@@ -134,6 +193,8 @@ def run_child(args):
 
     if size == 64:
         for length, c in [(256, 1), (384, 4), (384, 12)]:
+            if args.stage == "replay" and c == 12:
+                return diagnose(llm, "replay", SamplingParams)
             inputs = prompts(c, length)
             baseline, _, stats = execute("full", inputs, 32, True)
             require(stats["cold"], "No zero-history case")
@@ -204,7 +265,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--stage", choices=["prefix", "run"], help=argparse.SUPPRESS)
+    parser.add_argument("--diagnose", action="store_true", help="Isolate C12 full replay differences, no timing runs")
+    parser.add_argument("--stage", choices=["prefix", "run", *DIAGNOSTICS], help=argparse.SUPPRESS)
     parser.add_argument("--blocks", type=int, default=64, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.stage:
@@ -214,7 +276,12 @@ def main():
     require((Path(args.model) / "config.json").is_file(), "Need a local weight directory")
     args.out.mkdir(parents=True, exist_ok=False)
     records = []
-    for stage, blocks in [("prefix", 64), ("run", 64), ("run", 256), ("run", 1024), ("run", 4096)]:
+    stages = (
+        [(case, 64) for case in DIAGNOSTICS]
+        if args.diagnose
+        else [("prefix", 64), ("run", 64), ("run", 256), ("run", 1024), ("run", 4096)]
+    )
+    for stage, blocks in stages:
         path = args.out / f"{stage}-{blocks}.json"
         print("Starting", path.stem, flush=True)
         with path.with_suffix(".log").open("w") as log:
@@ -237,8 +304,22 @@ def main():
                 timeout=3600,
             )
         require(proc.returncode == 0, f"STOP {path.stem}, inspect local log before retrying")
-        records.extend(json.loads(path.read_text()))
-    summarize(records)
+        rows = json.loads(path.read_text())
+        if args.diagnose:
+            diff = next((r for r in rows if r["requests"]), None)
+            counts = "/".join(str(r["requests"]) for r in rows)
+            flags = ""
+            if "schedule_shape_same" in rows[0]:
+                flags = " same_shape/ids=" + "/".join(
+                    str(int(all(r[key] for r in rows))) for key in ("schedule_shape_same", "block_sets_same")
+                )
+            first = f" first={diff['request']},{diff['step']}" if diff else ""
+            gaps = f" gaps={diff['gaps']}" if diff and "gaps" in diff else ""
+            print(f"DIAG {stage} changed={counts}{flags}{first}{gaps}", flush=True)
+        else:
+            records.extend(rows)
+    if not args.diagnose:
+        summarize(records)
 
 
 if __name__ == "__main__":

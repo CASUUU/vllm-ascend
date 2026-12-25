@@ -6,11 +6,20 @@ import numpy as np
 import torch
 
 from tools.profiling.kvpp_trial import copy_blocks, planes, validation_target
-from tools.profiling.run_kvpp_trial import check_tokens, report
+from tools.profiling.run_kvpp_trial import check_tokens, compare_runs, report
 from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block_ids
 
 
 class TestKVPPStats(TestCase):
+    def test_replay_counts_changed_requests_without_counting_cascades(self):
+        first = ([[1, 2], [3, 4]], [([128], [0, 1], [5])], [[0.4, 0.5], [0.01, 0.3]])
+        other = ([[1, 2], [6, 7]], [([128], [0, 1], [6])], [[0.4, 0.5], [0.02, 0.3]])
+        self.assertEqual(
+            compare_runs(first, other),
+            dict(requests=1, request=1, step=0, schedule_shape_same=True, block_sets_same=False, gaps=[0.01, 0.02]),
+        )
+        self.assertEqual(compare_runs(([[1]], [], []), ([[1]], [], [])), {"requests": 0})
+
     def test_validation_keeps_live_null_and_inactive_rows_intact(self):
         live = torch.arange(24, dtype=torch.int8).view(6, 4)
         live[0].zero_()

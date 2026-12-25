@@ -111,6 +111,7 @@ class TrialTransport:
         max_rows = min(self.capacity, runner.vllm_config.scheduler_config.max_num_seqs * 4)
         self.buffer = next(iter(self.views.values()))[0].new_empty(max_rows * max(self.widths.values()))
         self.samples: list[TrialStats] = []
+        self.trace: list[tuple] | None = None
 
     def agree(self, value):
         peers: list[Any] = [None, None]
@@ -132,6 +133,14 @@ class TrialTransport:
         self.agree((self.mode, ids))
         if result is None or ids is None:
             raise ValueError("Invalid history table")
+        if self.trace is not None:
+            self.trace.append(
+                (
+                    batch.num_computed_tokens_np[:n].tolist(),
+                    batch.query_start_loc_np[: n + 1].tolist(),
+                    ids,
+                )
+            )
         selected = bool(ids) and self.mode != "full" and (self.mode != "auto" or len(ids) / self.capacity < 0.30)
         self.ids = None
         if selected:
@@ -223,3 +232,19 @@ class TrialWorker:
 
     def kvpp_trial_report(self):
         return [asdict(sample) for sample in self._kvpp_trial.samples]
+
+    def kvpp_trial_diagnose(self, case: str):
+        """Only called between completed generate calls in the disposable APC-off engine."""
+        trial = self._kvpp_trial
+        if trial.mode != "full" or self.model_runner.vllm_config.cache_config.enable_prefix_caching:
+            raise RuntimeError("Diagnostic requires full mode without prefix caching")
+        trial.trace = []
+        if case in ("sync", "zero"):
+            torch.npu.synchronize()
+        if case == "zero":
+            for raw in trial.original._layer_buffers.values():
+                raw.zero_()
+            torch.npu.synchronize()
+
+    def kvpp_trial_trace(self):
+        return self._kvpp_trial.trace
