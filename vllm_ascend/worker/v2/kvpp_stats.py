@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Host-side diagnostics for a single full-attention KVPP group."""
+
+from collections.abc import Callable
+
+import numpy as np
+
+
+def count_history_blocks(
+    history: np.ndarray,
+    block_size: int,
+    capacity: int,
+    read_table: Callable[[int], np.ndarray],
+) -> tuple[int, int] | None:
+    """Return unique physical blocks and logical references, rejecting incomplete samples."""
+    if capacity <= 0 or block_size <= 0 or np.any(history < 0):
+        return None
+    counts = (history.astype(np.int64) + block_size - 1) // block_size
+    width = int(counts.max(initial=0))
+    if not width:
+        return 0, 0
+
+    # The gathered rows already follow batch order. Trailing columns may
+    # contain newly allocated blocks, lookahead slots or stale padding.
+    table = read_table(width)
+    if table.shape != (len(counts), width):
+        return None
+    ids = table[np.arange(width) < counts[:, None]]
+    # Block zero is the reserved null block in vLLM's block pool.
+    if np.any(ids <= 0) or np.any(ids >= capacity):
+        return None
+    return np.unique(ids).size, ids.size
