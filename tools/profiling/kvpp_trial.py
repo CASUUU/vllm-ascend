@@ -71,6 +71,11 @@ def copy_blocks(views, ids, packed, *, gather):
         raise ValueError("Packed payload length mismatch")
 
 
+def validation_target(views, receiver):
+    """Keep sentinel bytes out of live scratch, including the null and padding rows."""
+    return [view.bitwise_not() if receiver else view.clone() for view in views]
+
+
 class TrialTransport:
     """One reusable payload buffer, serialized by the existing single prefetch thread."""
 
@@ -156,11 +161,9 @@ class TrialTransport:
             self.original.prefetch(layer_name, cache_ready, transfer_stream)
         with torch.npu.stream(transfer_stream):
             transfer_stream.wait_event(cache_ready)
-            # Full-reference snapshots are used only in the small correctness run.
-            reference = [view.clone() for view in views] if validate else []
-            if validate and self.rank != owner:
-                for view in views:
-                    view.bitwise_not_()
+            # Attention consumes the full reference in validate. Only active/auto
+            # scatter into live scratch and exercise selective inference.
+            target = validation_target(views, self.rank != owner) if validate else views
             marks = [torch.npu.Event(enable_timing=True) for _ in range(4)] if measure else []
             if measure:
                 marks[0].record(transfer_stream)
@@ -173,7 +176,7 @@ class TrialTransport:
             if measure:
                 marks[2].record(transfer_stream)
             if self.rank != owner:
-                copy_blocks(views, ids, packed, gather=False)
+                copy_blocks(target, ids, packed, gather=False)
             done = marks[3] if measure else torch.npu.Event()
             done.record(transfer_stream)
         done.synchronize()
@@ -181,7 +184,7 @@ class TrialTransport:
             # Independent CPU indexing also catches a consistent permutation on both devices.
             rows = ids.cpu().numpy()
             valid = True
-            for actual, expected in zip(views, reference, strict=True):
+            for actual, expected in zip(target, views, strict=True):
                 baseline = expected.cpu().numpy()
                 if self.rank != owner:
                     untouched = ~baseline

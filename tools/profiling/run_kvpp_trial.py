@@ -24,6 +24,23 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
+def check_tokens(expected, tokens, *, mode, blocks, profile):
+    """Identify the first divergence without writing prompts or generated IDs to the log."""
+    if expected is None or tokens == expected:
+        return
+    differences = [
+        (step, request)
+        for request, (reference, result) in enumerate(zip(expected, tokens, strict=True))
+        for step, (a, b) in enumerate(zip(reference, result, strict=True))
+        if a != b
+    ]
+    step, request = min(differences)
+    raise RuntimeError(
+        f"Token mismatch: mode={mode} blocks={blocks} C={len(tokens)} profile={profile} "
+        f"request_0based={request} output_step_0based={step} differing_positions={len(differences)}"
+    )
+
+
 def report(peers, mode, layout):
     capacity, layers, width = layout
     a, b = peers
@@ -94,8 +111,8 @@ def run_child(args):
         seconds = perf_counter() - start
         tokens = [list(answer.outputs[0].token_ids) for answer in answers]
         require(len(tokens) == len(inputs) and all(len(t) == output for t in tokens), "Incomplete output")
-        require(expected is None or tokens == expected, f"Token mismatch: mode={mode} blocks={size} C={len(inputs)}")
         summary = report(llm.collective_rpc("kvpp_trial_report"), mode, layouts[0]) if profile else {}
+        check_tokens(expected, tokens, mode=mode, blocks=size, profile=profile)
         return tokens, len(tokens) * output / seconds, summary
 
     if prefix:
@@ -120,8 +137,10 @@ def run_child(args):
             inputs = prompts(c, length)
             baseline, _, stats = execute("full", inputs, 32, True)
             require(stats["cold"], "No zero-history case")
-            for mode in ("validate", "active", "auto"):
+            # A repeated full run checks deterministic replay before testing either transport.
+            for mode in ("full", "validate", "active", "auto"):
                 execute(mode, inputs, 32, True, baseline)
+                print(f"PASS blocks=64 C={c} mode={mode}", flush=True)
         print("PASS rank IDs / byte comparison / greedy tokens", flush=True)
     results = []
     workloads = [(1, 16)]

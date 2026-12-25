@@ -5,12 +5,28 @@ from unittest import TestCase
 import numpy as np
 import torch
 
-from tools.profiling.kvpp_trial import copy_blocks, planes
-from tools.profiling.run_kvpp_trial import report
+from tools.profiling.kvpp_trial import copy_blocks, planes, validation_target
+from tools.profiling.run_kvpp_trial import check_tokens, report
 from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block_ids
 
 
 class TestKVPPStats(TestCase):
+    def test_validation_keeps_live_null_and_inactive_rows_intact(self):
+        live = torch.arange(24, dtype=torch.int8).view(6, 4)
+        live[0].zero_()
+        original = live.clone()
+        target = validation_target([live], receiver=True)
+        ids = torch.tensor([1, 4])
+        copy_blocks(target, ids, live[ids].flatten(), gather=False)
+        expected = ~original
+        expected[ids] = original[ids]
+        self.assertTrue(torch.equal(target[0], expected))
+        self.assertTrue(torch.equal(live, original))
+
+    def test_first_difference_across_requests(self):
+        with self.assertRaisesRegex(RuntimeError, "request_0based=1 output_step_0based=0 differing_positions=2"):
+            check_tokens([[1, 2], [3, 4]], [[1, 5], [6, 4]], mode="validate", blocks=64, profile=True)
+
     def test_noncontiguous_ids_and_component_round_trip(self):
         table = np.array([[3, 1, 2], [3, 2, 0]])
         ids, refs = history_block_ids(np.array([129, 128]), 128, 4, lambda w: table[:, :w])
