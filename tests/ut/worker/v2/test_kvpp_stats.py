@@ -1,12 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
 from unittest import TestCase
 
 import numpy as np
+import torch
 
-from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks
+from tools.profiling.kvpp_trial import copy_blocks, planes
+from tools.profiling.run_kvpp_trial import report
+from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block_ids
 
 
 class TestKVPPStats(TestCase):
+    def test_noncontiguous_ids_and_component_round_trip(self):
+        table = np.array([[3, 1, 2], [3, 2, 0]])
+        ids, refs = history_block_ids(np.array([129, 128]), 128, 4, lambda w: table[:, :w])
+        self.assertEqual((ids.tolist(), refs), ([1, 3], 3))
+        raw = torch.arange(48, dtype=torch.int8)
+        ctx = {
+            "main": SimpleNamespace(kv_cache=(raw[:16].view(4, 4), raw[16:24].view(4, 2))),
+            "index": SimpleNamespace(kv_cache=(raw[24:].view(4, 6)[:, :4], raw[24:].view(4, 6)[:, 4:])),
+        }
+        specs = {
+            "main": SimpleNamespace(page_size_bytes=6, contiguous_cache_components=True),
+            "index": SimpleNamespace(page_size_bytes=6, contiguous_cache_components=False),
+        }
+        views = planes(raw, tuple(ctx), specs, ctx, 4)
+        packed = torch.empty(24, dtype=torch.int8)
+        copy_blocks(views, torch.from_numpy(ids), packed, gather=True)
+        expected = torch.cat([raw[4:8], raw[12:16], raw[18:20], raw[22:24], raw[30:36], raw[42:48]])
+        self.assertTrue(torch.equal(packed, expected))
+        destination = [torch.full_like(v, -1) for v in views]
+        copy_blocks(destination, torch.from_numpy(ids), packed, gather=False)
+        for source, restored in zip(views, destination, strict=True):
+            self.assertTrue(torch.equal(source[1::2], restored[1::2]))
+            self.assertTrue((restored[::2] == -1).all())
+
+    def test_mismatched_rank_payload_stops_trial(self):
+        sample = dict(active=1, calls=3, payload=64, selected=True, decode=True, refs=1)
+        with self.assertRaisesRegex(RuntimeError, "Ranks disagree on payload"):
+            report([[sample], [dict(sample, payload=32)]], "active", (64, 3, 64))
+
     def test_history_prefixes(self):
         table = np.array([[7, 2, 9, 8], [7, 2, 5, 6], [3, 4, 0, 0]])
         for history, expected in [

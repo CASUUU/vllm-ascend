@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from time import perf_counter_ns
 from typing import Any
@@ -40,6 +41,8 @@ class KVPPRuntime:
 
     def __init__(self, scheduler: KVPPScheduler | None = None) -> None:
         self.scheduler = scheduler
+        # Only installed by the offline TP2 experiment after model initialization.
+        self.batch_probe: Callable[[Any, tuple[torch.Tensor, ...]], BroadcastStats | None] | None = None
 
     @classmethod
     def create_from_kv_cache(

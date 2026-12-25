@@ -653,7 +653,10 @@ class AscendModelState(DefaultModelState):
                 if self.pcp_manager is not None and not self.kvpp_is_dummy_run
                 else input_batch
             )
-            if (
+            probe = getattr(self.kvpp_runtime, "batch_probe", None)
+            if probe is not None and not self.kvpp_is_dummy_run and not for_capture and not input_batch.is_dummy:
+                self.kvpp_runtime.scheduler.stats = probe(input_batch, block_tables)
+            elif (
                 logger.isEnabledFor(logging.DEBUG)
                 and not self.kvpp_is_dummy_run
                 and not for_capture
