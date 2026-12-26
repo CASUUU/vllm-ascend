@@ -1,16 +1,67 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
-from tools.profiling.kvpp_trial import copy_blocks, planes, validation_target
+from tools.profiling.kvpp_abc import ABLATIONS, stream
+from tools.profiling.kvpp_trial import TrialTransport, TrialWorker, copy_blocks, planes, validation_target
 from tools.profiling.run_kvpp_trial import check_pair, check_tokens, compare_runs, report
 from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block_ids
 
 
 class TestKVPPStats(TestCase):
+    def test_incremental_latency_excludes_prefill_from_intervals(self):
+        engine = Mock()
+        engine.has_unfinished_requests.side_effect = [True, True, True, False]
+
+        def event(token, finished):
+            return SimpleNamespace(request_id="q", finished=finished, outputs=[SimpleNamespace(token_ids=[token])])
+
+        engine.step.side_effect = [[], [event(7, False)], [event(8, True)]]
+        with patch("tools.profiling.kvpp_abc.perf_counter", side_effect=[0, 0.5, 1, 1.25, 1.5]):
+            tokens, result = stream(engine, "q", {}, SimpleNamespace(max_tokens=2))
+        self.assertEqual(tokens, [7, 8])
+        self.assertEqual((result["ttft_ms"], result["tpot_ms"], result["e2e_ms"]), (1000, 250, 1500))
+        self.assertEqual(result["itl_ms"], [250])
+        engine.has_unfinished_requests.side_effect = [True]
+        coalesced = event(7, True)
+        coalesced.outputs[0].token_ids.append(8)
+        engine.step.side_effect = [[coalesced]]
+        with self.assertRaisesRegex(RuntimeError, "Coalesced"):
+            stream(engine, "q", {}, SimpleNamespace(max_tokens=2))
+
+    def test_ablation_steps_preserve_full_payload_until_active(self):
+        t = TrialTransport.__new__(TrialTransport)
+        t.capacity, t.block_size, t.tracing = 8, 128, False
+        t.buffer = torch.empty(16, dtype=torch.int8)
+        t.views = {"layer": [torch.arange(32, dtype=torch.int8).view(8, 4)]}
+        t.widths = {"layer": 4}
+        t.shadow = None
+        t.samples = []
+        t.original = object()
+        t.agree = Mock()
+        runner = SimpleNamespace(kvpp=SimpleNamespace(scheduler=SimpleNamespace()))
+        worker = SimpleNamespace(model_runner=runner, _kvpp_trial=t)
+        batch = SimpleNamespace(num_reqs=1, num_computed_tokens_np=np.array([129]), is_prefilling_np=np.array([False]))
+        for i, mode in enumerate(ABLATIONS):
+            with self.subTest(mode=mode):
+                TrialWorker.kvpp_trial_mode(worker, mode, False)
+                t.agree.reset_mock()
+                t.ids = None
+                if i == 0:
+                    self.assertIsNone(runner.kvpp.batch_probe)
+                    continue
+                runner.kvpp.batch_probe(batch, (torch.tensor([[4, 1]]),))
+                self.assertEqual(t.agree.call_count, int(i >= 3))
+                self.assertEqual(t.ids.tolist() if t.ids is not None else [], [1, 4] if i >= 4 else [])
+                self.assertIs(runner.kvpp.scheduler.transport, t if i >= 5 else t.original)
+                self.assertEqual(bool(t.samples and t.samples[-1].selected), i == 6)
+                if i == 5:
+                    self.assertNotEqual(t.views["layer"][0].data_ptr(), t.shadow["layer"][0].data_ptr())
+
     def test_paired_runs_match_by_ordinal_and_physical_row_order(self):
         reference = [dict(blocks=64, concurrency=1, stats={"trace": [[[3, 1]]]}, outputs=[[[2]], [[4]]])]
         check_pair(reference, reference, "repeat")

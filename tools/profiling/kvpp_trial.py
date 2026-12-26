@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline-only TP2 transport installed through the worker extension API."""
 
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from time import perf_counter_ns
 from typing import Any
@@ -105,13 +106,15 @@ class TrialTransport:
                 ],
             )
         )
-        # At most four history pages per request for the 512-token trial.
-        if self.block_size != 128 or runner.vllm_config.model_config.max_model_len != 512:
-            raise ValueError("Trial requires 128-token blocks and max_model_len=512")
-        max_rows = min(self.capacity, runner.vllm_config.scheduler_config.max_num_seqs * 4)
+        limit = runner.vllm_config.model_config.max_model_len
+        if self.block_size != 128 or limit not in (512, 4224):
+            raise ValueError("Trial requires 128-token blocks and a 512 or 4224 token limit")
+        max_rows = min(self.capacity, runner.vllm_config.scheduler_config.max_num_seqs * (limit // self.block_size))
         self.buffer = next(iter(self.views.values()))[0].new_empty(max_rows * max(self.widths.values()))
         self.samples: list[TrialStats] = []
         self.trace: list[tuple] | None = None
+        self.tracing = False
+        self.shadow = None
 
     def agree(self, value):
         peers: list[Any] = [None, None]
@@ -122,15 +125,30 @@ class TrialTransport:
     def prepare(self, batch, tables):
         start = perf_counter_ns()
         n = batch.num_reqs
-        result = history_block_ids(
-            batch.num_computed_tokens_np[:n],
-            self.block_size,
-            self.capacity,
-            lambda width: tables[0][:n, :width].cpu().numpy(),
-        )
+        history = batch.num_computed_tokens_np[:n]
+        # M1 stops immediately after the same bounded read used by the index path.
+        if self.mode == "read" and not self.profile:
+            width = int((history.max(initial=0) + self.block_size - 1) // self.block_size)
+            if width:
+                tables[0][:n, :width].cpu().numpy()
+            return None
+        if self.tracing:
+            width = int((history.max(initial=0) + self.block_size - 1) // self.block_size)
+            with torch.profiler.record_function("KVPP::ReadBlockTable"):
+                host = tables[0][:n, :width].cpu().numpy() if width else None
+            with torch.profiler.record_function("KVPP::Unique"):
+                result = history_block_ids(history, self.block_size, self.capacity, lambda _: host)
+        else:
+            result = history_block_ids(
+                history, self.block_size, self.capacity, lambda width: tables[0][:n, :width].cpu().numpy()
+            )
         ids = None if result is None else result[0].tolist()
-        # Check exact ordered IDs even for empty history before submitting any HCCL work.
-        self.agree((self.mode, ids))
+        # M2 never changes the collective and intentionally omits the host check.
+        if self.tracing:
+            with torch.profiler.record_function("KVPP::RankCheck"):
+                self.agree((self.mode, ids))
+        elif self.mode != "index" or self.profile:
+            self.agree((self.mode, ids))
         if result is None or ids is None:
             raise ValueError("Invalid history table")
         if self.trace is not None:
@@ -148,12 +166,18 @@ class TrialTransport:
                     [row[: int(count)].tolist() for row, count in zip(rows, counts, strict=True)],
                 )
             )
-        selected = bool(ids) and self.mode != "full" and (self.mode != "auto" or len(ids) / self.capacity < 0.30)
+        selected = bool(ids) and (
+            self.mode in ("active", "validate") or (self.mode == "auto" and len(ids) / self.capacity < 0.30)
+        )
         self.ids = None
-        if selected:
+        if selected or (ids and self.mode in ("upload", "copy")):
             if len(ids) * max(self.widths.values()) > self.buffer.numel():
                 raise ValueError("Exceeded trial scratch capacity")
-            self.ids = torch.tensor(ids, dtype=torch.long, device=self.buffer.device)
+            if self.tracing:
+                with torch.profiler.record_function("KVPP::UploadIDs"):
+                    self.ids = torch.tensor(ids, dtype=torch.long, device=self.buffer.device)
+            else:
+                self.ids = torch.tensor(ids, dtype=torch.long, device=self.buffer.device)
         self.sample = TrialStats(
             len(ids),
             self.capacity,
@@ -173,6 +197,7 @@ class TrialTransport:
         views = self.views[layer_name]
         packed = self.buffer[: ids.numel() * self.widths[layer_name]]
         validate = self.mode == "validate"
+        payload = self.original._layer_buffers[layer_name] if self.mode == "copy" else packed
         if validate:
             self.original.prefetch(layer_name, cache_ready, transfer_stream)
         with torch.npu.stream(transfer_stream):
@@ -180,19 +205,31 @@ class TrialTransport:
             # Attention consumes the full reference in validate. Only active/auto
             # scatter into live scratch and exercise selective inference.
             target = validation_target(views, self.rank != owner) if validate else views
+            if self.mode == "copy":
+                # M5 broadcasts real full KV and scatters dummy bytes only to private storage.
+                target = self.shadow[layer_name]
             marks = [torch.npu.Event(enable_timing=True) for _ in range(4)] if measure else []
             if measure:
                 marks[0].record(transfer_stream)
             if self.rank == owner:
-                copy_blocks(views, ids, packed, gather=True)
+                if self.tracing:
+                    with torch.profiler.record_function("KVPP::Gather"):
+                        copy_blocks(views, ids, packed, gather=True)
+                else:
+                    copy_blocks(views, ids, packed, gather=True)
             if measure:
                 marks[1].record(transfer_stream)
-            work = dist.broadcast(packed, src=owner, group=self.group.device_group, async_op=True)
-            work.wait()
+            with torch.profiler.record_function("KVPP::Broadcast") if self.tracing else nullcontext():
+                work = dist.broadcast(payload, src=owner, group=self.group.device_group, async_op=True)
+                work.wait()
             if measure:
                 marks[2].record(transfer_stream)
             if self.rank != owner:
-                copy_blocks(target, ids, packed, gather=False)
+                if self.tracing:
+                    with torch.profiler.record_function("KVPP::Scatter"):
+                        copy_blocks(target, ids, packed, gather=False)
+                else:
+                    copy_blocks(target, ids, packed, gather=False)
             done = marks[3] if measure else torch.npu.Event()
             done.record(transfer_stream)
         done.synchronize()
@@ -216,7 +253,7 @@ class TrialTransport:
                 self.sample.gather_us += marks[0].elapsed_time(marks[1]) * 1000
             else:
                 self.sample.scatter_us += marks[2].elapsed_time(marks[3]) * 1000
-            return packed.numel(), marks[1].elapsed_time(marks[2]) * 1000
+            return payload.numel(), marks[1].elapsed_time(marks[2]) * 1000
         return None
 
 
@@ -234,7 +271,15 @@ class TrialWorker:
         trial.profile = profile
         trial.samples.clear()
         trial.trace = None
-        runtime.scheduler.transport = trial.original if mode == "full" else trial
+        if mode == "copy" and trial.shadow is None:
+            scratch = trial.buffer.new_empty(trial.capacity * max(trial.widths.values()))
+            trial.shadow = {}
+            for name, views in trial.views.items():
+                lengths = [v.numel() for v in views]
+                parts = scratch[: sum(lengths)].split(lengths)
+                trial.shadow[name] = [p.view_as(v) for p, v in zip(parts, views, strict=True)]
+            trial.buffer.zero_()
+        runtime.scheduler.transport = trial if mode in ("active", "auto", "validate", "copy") else trial.original
         runtime.batch_probe = None if mode == "full" and not profile else trial.prepare
         return trial.capacity, len(trial.views), sum(trial.widths.values())
 
@@ -259,3 +304,38 @@ class TrialWorker:
 
     def kvpp_trial_start_trace(self):
         self._kvpp_trial.trace = []
+
+    def kvpp_trial_profiler(self, directory):
+        """Capture one isolated request on each worker, including the prefetch thread."""
+        import torch_npu
+
+        trial = self._kvpp_trial
+        scheduler = self.model_runner.kvpp.scheduler
+        torch.npu.synchronize()
+        if directory is None:
+            self._trial_profiler.stop()
+            scheduler.wait_for_layer, trial.original.prefetch, self.model_runner.kvpp.batch_probe = self._trial_hooks
+            trial.tracing = False
+            return
+
+        def marked(name, fn):
+            def call(*args, **kwargs):
+                with torch.profiler.record_function("KVPP::" + name):
+                    return fn(*args, **kwargs)
+
+            return call
+
+        api = torch_npu.profiler
+        self._trial_profiler = api.profile(
+            activities=[api.ProfilerActivity.CPU, api.ProfilerActivity.NPU],
+            on_trace_ready=api.tensorboard_trace_handler(directory, worker_name=f"rank{trial.rank}"),
+            experimental_config=api._ExperimentalConfig(profiler_level=api.ProfilerLevel.Level1),
+        )
+        probe = self.model_runner.kvpp.batch_probe
+        self._trial_hooks = scheduler.wait_for_layer, trial.original.prefetch, probe
+        scheduler.wait_for_layer = marked("WaitForLayer", scheduler.wait_for_layer)
+        trial.original.prefetch = marked("FullPrefetch", trial.original.prefetch)
+        if probe is not None:
+            self.model_runner.kvpp.batch_probe = marked("PrepareActiveBlocks", probe)
+        trial.tracing = True
+        self._trial_profiler.start()
