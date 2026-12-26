@@ -78,7 +78,12 @@ def diagnostic(llm, mode, prompt, params, cached):
     return list(answer.outputs[0].token_ids), traces[0], stats
 
 
-def timed_case(llm, stage, mode, length, output, sampling, delta_kind):
+def check_audit(rpc):
+    audit = rpc("kvpp_trial_audit")
+    require(len(audit) == 2 and audit[0] and audit[0] == audit[1], "Timed rank history mismatch")
+
+
+def timed_case(llm, stage, mode, length, output, sampling, delta_kind, *, clock=False):
     """A uses generate throughput. B uses separate incremental engine runs, with exact APC seeding."""
     shared = stage == "B3"
     batch = prompts(2 if shared else 1, length, shared)
@@ -117,19 +122,32 @@ def timed_case(llm, stage, mode, length, output, sampling, delta_kind):
         if i:
             runs.append(metrics)
     if mode in ("local", "mirror", "fast"):
-        audit = llm.collective_rpc("kvpp_trial_audit")
-        require(len(audit) == 2 and audit[0] and audit[0] == audit[1], "Timed rank history mismatch")
+        check_audit(llm.collective_rpc)
     seed()
     final, trace, diag = diagnostic(llm, mode, prompt, params(output), 256 if shared else 0)
     require(len(final) == output, "Incomplete diagnostic output")
     outputs.append(final)
+    if clock:
+        # Both modes consume the same extra request to preserve allocation order.
+        rpc = llm.collective_rpc
+        rpc("kvpp_trial_mode", args=(mode, False))
+        if mode == "mirror":
+            rpc("kvpp_trial_prepare_clock", args=(True,))
+        answer = llm.generate([prompt], params(output), use_tqdm=False)[0]
+        require(len(answer.outputs[0].token_ids) == output, "Incomplete clock replay")
+        outputs.append(list(answer.outputs[0].token_ids))
+        if mode == "mirror":
+            rows = rpc("kvpp_trial_prepare_clock", args=(False,))
+            check_audit(rpc)
+            require(len(rows) == 2 and all(len(rank) == len(trace) for rank in rows), "Incomplete prepare samples")
+            diag["prepare_ns_by_rank"] = rows
     return dict(outputs=outputs, trace=trace, metrics=aggregate(runs), diagnostic=diag)
 
 
-def capture(llm, mode, path, sampling):
+def capture(llm, mode, path, sampling, *, offline=False):
     path.mkdir(parents=True, exist_ok=True)
     rpc = llm.collective_rpc
-    rpc("kvpp_trial_mode", args=(mode, False))
+    rpc("kvpp_trial_mode", args=(mode, mode == "mirror"))
     prompt = prompts(1, 384)
 
     def run():
@@ -139,11 +157,15 @@ def capture(llm, mode, path, sampling):
         return tokens
 
     warm = run()
-    rpc("kvpp_trial_profiler", args=(str(path.resolve()),))
+    if mode == "mirror":
+        rpc("kvpp_trial_mode", args=(mode, False))
+    rpc("kvpp_trial_profiler", args=(str(path.resolve()), offline))
     try:
         tokens = run()
     finally:
         rpc("kvpp_trial_profiler", args=(None,))
+    if mode == "mirror":
+        check_audit(rpc)
     return {"trace": dict(outputs=[warm, tokens], trace=None)}
 
 
@@ -173,14 +195,24 @@ def child(args):
         additional_config={"enable_kvpp": True},
         worker_extension_cls="tools.profiling.kvpp_trial.TrialWorker",
     )
-    if args.stage == "C":
-        return capture(llm, args.mode, args.out / f"trace-{args.blocks}-{args.mode}", SamplingParams)
+    if args.stage in ("C", "raw"):
+        return capture(
+            llm, args.mode, args.out / f"trace-{args.blocks}-{args.mode}", SamplingParams, offline=args.stage == "raw"
+        )
+    stage = "A" if args.stage == "clock" else args.stage
     cases = {"A": [(384, 128), (384, 16)], "B12": [(128, 128), (384, 128)], "B3": [(384, 128)], "B4": [(4096, 128)]}
     return {
         f"{length}x{output}": timed_case(
-            llm, args.stage, args.mode, length, output, SamplingParams, RequestOutputKind.DELTA
+            llm,
+            stage,
+            args.mode,
+            length,
+            output,
+            SamplingParams,
+            RequestOutputKind.DELTA,
+            clock=args.stage == "clock" and output == 128,
         )
-        for length, output in cases[args.stage]
+        for length, output in cases[stage]
     }
 
 
@@ -267,7 +299,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="Skip completed groups in the same experiment directory")
-    parser.add_argument("--stage", choices=("A", "B12", "B3", "B4", "C"), help=argparse.SUPPRESS)
+    parser.add_argument("--stage", choices=("A", "B12", "B3", "B4", "C", "clock", "raw"), help=argparse.SUPPRESS)
     parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES), help=argparse.SUPPRESS)
     parser.add_argument("--blocks", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)

@@ -7,7 +7,8 @@ import numpy as np
 import torch
 
 from tools.profiling.kvpp_abc import ABLATIONS, stream
-from tools.profiling.kvpp_d1 import allowed_ids, idle_pairs, run_group
+from tools.profiling.kvpp_d1 import allowed_ids, idle_pairs, run_group, run_modes
+from tools.profiling.kvpp_mirror import clock_summary, order
 from tools.profiling.kvpp_trial import (
     TrialBlockMirror,
     TrialTransport,
@@ -21,6 +22,41 @@ from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block
 
 
 class TestKVPPStats(TestCase):
+    def test_mirror_first_still_compares_tokens_against_full(self):
+        self.assertEqual(order(64, 0), ("full", "mirror"))
+        self.assertEqual(order(64, 1), ("mirror", "full"))
+        self.assertEqual(order(64, 2), order(64, 0))
+        rows = [dict(case=dict(trace=None, outputs=[[token]])) for token in (3, 8)]
+        with (
+            patch("tools.profiling.kvpp_d1.launch", side_effect=rows),
+            self.assertRaisesRegex(RuntimeError, "Token mismatch: mode=mirror"),
+        ):
+            stop = Mock(wait=Mock(return_value=False), is_set=Mock(return_value=False))
+            run_modes(None, "clock", 64, order(64, 1), (0, 1), stop, lambda: [(0, 1)])
+
+    def test_prepare_clock_measures_host_calls_without_device_table(self):
+        t = TrialTransport.__new__(TrialTransport)
+        t.mode, t.profile, t.tracing, t.trace = "mirror", False, False, None
+        t.capacity, t.block_size, t.widths = 8, 128, {"layer": 2}
+        t.buffer, t.samples, t.audit = torch.empty(8), [], []
+        t.mirror = Mock()
+        t.mirror.read.return_value = np.array([[4, 2]])
+        worker = SimpleNamespace(_kvpp_trial=t)
+        TrialWorker.kvpp_trial_prepare_clock(worker, True)
+        for n, prefill in [(0, True), (129, True), (130, False)]:
+            batch = SimpleNamespace(
+                num_reqs=1, num_computed_tokens_np=np.array([n]), is_prefilling_np=np.array([prefill])
+            )
+            with patch("tools.profiling.kvpp_trial.perf_counter_ns", side_effect=range(0, 10000, 1000)):
+                t.prepare(batch, ())
+        rows = TrialWorker.kvpp_trial_prepare_clock(worker, False)
+        self.assertEqual(t.ids.tolist(), [2, 4])
+        self.assertIsNone(t.prepare_clock)
+        clocks = clock_summary([rows])[0]
+        self.assertEqual(clocks["cold"]["total"], 1)
+        self.assertEqual(clocks["prefill"]["table"], 1)
+        self.assertEqual(clocks["decode"], dict(history=1, table=1, build_ids=2, upload_call=1, total=6))
+
     def test_d1_mirror_follows_request_slots_and_overwrites(self):
         counts = np.zeros((1, 3), dtype=int)
 

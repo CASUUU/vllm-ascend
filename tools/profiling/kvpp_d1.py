@@ -165,10 +165,8 @@ def brief(summary):
     return "\n".join(lines)
 
 
-def run_group(args, job, pair, stop, probe):
-    stage, blocks = job
+def run_modes(args, stage, blocks, labels, pair, stop, probe):
     name = f"{stage}-{blocks}"
-    labels = ("full", "active", *D1_MODES, "repeat") if stage == "A" else ("full", "active", "fast", "repeat")
     modes = {}
     for label in labels:
         # Allow the previous process to release memory. Never migrate part of a comparison.
@@ -188,19 +186,27 @@ def run_group(args, job, pair, stop, probe):
         with TemporaryDirectory(prefix="kvpp-") as rpc:
             env["VLLM_RPC_BASE_PATH"] = rpc
             rows = launch(args, stage, blocks, label, env=env)
-        if label != "full":
-            check(modes["full"], rows, label, blocks)
         modes[label] = rows
-    result = dict(devices=pair, summary=summarize(modes))
+        if "full" in modes:
+            for other in modes if label == "full" else [label]:
+                if other != "full":
+                    check(modes["full"], modes[other], other, blocks)
     for rows in modes.values():
         for case in rows.values():
             del case["outputs"], case["trace"]
     (args.out / f"{name}.json").write_text(json.dumps(modes, indent=2))
-    return result
+    return modes
 
 
-def schedule(args, summary):
-    pending = [job for job in GROUPS if f"{job[0]}-{job[1]}" not in summary]
+def run_group(args, job, pair, stop, probe):
+    stage, blocks = job
+    labels = ("full", "active", *D1_MODES, "repeat") if stage == "A" else ("full", "active", "fast", "repeat")
+    modes = run_modes(args, stage, blocks, labels, pair, stop, probe)
+    return dict(devices=pair, summary=summarize(modes)) if modes else None
+
+
+def schedule(args, summary, *, groups=GROUPS, worker=run_group):
+    pending = [job for job in groups if f"{job[0]}-{job[1]}" not in summary]
     running = {}
     stop, probe_lock = Event(), Lock()
 
@@ -223,7 +229,7 @@ def schedule(args, summary):
                             job = pending.pop(0)
                             print("LEASE", job, pair, flush=True)
                             lease = leases.enter_context(stack.pop_all())
-                            running[pool.submit(run_group, args, job, pair, stop, probe)] = (job, lease)
+                            running[pool.submit(worker, args, job, pair, stop, probe)] = (job, lease)
                 if not running:
                     require(monotonic() - since < args.wait_seconds, "No verified idle pair; resume later")
                     sleep(10)

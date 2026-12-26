@@ -3,6 +3,7 @@
 
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from time import perf_counter_ns
 from typing import Any
 
@@ -112,6 +113,8 @@ def validation_target(views, receiver):
 class TrialTransport:
     """One reusable payload buffer, serialized by the existing single prefetch thread."""
 
+    prepare_clock: list | None = None
+
     def __init__(self, runner):
         self.original = runner.kvpp.scheduler.transport
         self.group = get_kvpp_group()
@@ -182,6 +185,9 @@ class TrialTransport:
                 raise ValueError("4D-1 is restricted to single-request TP2 replay")
             if not self.profile and history[0] == 0:
                 self.ids = None
+                if self.prepare_clock is not None:
+                    elapsed = perf_counter_ns() - start
+                    self.prepare_clock.append(("cold", elapsed, 0, 0, 0, elapsed))
                 return None
         # M1 stops immediately after the same bounded read used by the index path.
         if self.mode == "read" and not self.profile:
@@ -189,7 +195,22 @@ class TrialTransport:
             if width:
                 tables[0][:n, :width].cpu().numpy()
             return None
-        if self.mode in ("mirror", "fast"):
+        clock = self.prepare_clock
+        if clock is not None:
+            # Extra C1 mirror replay only. Include filtering and tolist in the
+            # ID-building cost, excluding the separately timed table lookup.
+            before_ids = perf_counter_ns()
+            read_ns = 0
+
+            def timed_read(width):
+                nonlocal read_ns
+                begin = perf_counter_ns()
+                rows = self.mirror.read(batch, width)
+                read_ns = perf_counter_ns() - begin
+                return rows
+
+            result = history_block_ids(history, self.block_size, self.capacity, timed_read)
+        elif self.mode in ("mirror", "fast"):
             result = history_block_ids(history, self.block_size, self.capacity, lambda w: self.mirror.read(batch, w))
             if self.profile:
                 width = int((history[0] + self.block_size - 1) // self.block_size)
@@ -208,13 +229,15 @@ class TrialTransport:
         local = self.mode in LOCAL_IDS and not self.profile
         ids = None if result is None else (result[0] if local and self.mode == "fast" else result[0].tolist())
         # M2 never changes the collective and intentionally omits the host check.
-        if self.tracing:
+        if self.tracing and not local:
             with torch.profiler.record_function("KVPP::RankCheck"):
                 self.agree((self.mode, ids))
         elif not local and (self.mode != "index" or self.profile):
             self.agree((self.mode, ids))
         if result is None or ids is None:
             raise ValueError("Invalid history table")
+        if clock is not None:
+            after_ids = perf_counter_ns()
         if self.trace is not None:
             history = batch.num_computed_tokens_np[:n]
             offsets = batch.query_start_loc_np[: n + 1]
@@ -240,6 +263,8 @@ class TrialTransport:
         if selected or (len(ids) and self.mode in ("upload", "copy")):
             if len(ids) * max(self.widths.values()) > self.buffer.numel():
                 raise ValueError("Exceeded trial scratch capacity")
+            if clock is not None:
+                before_upload = perf_counter_ns()
             if self.mode == "fast":
                 self.upload(result[0])
             elif self.tracing:
@@ -247,6 +272,19 @@ class TrialTransport:
                     self.ids = torch.tensor(ids, dtype=torch.long, device=self.buffer.device)
             else:
                 self.ids = torch.tensor(ids, dtype=torch.long, device=self.buffer.device)
+            if clock is not None:
+                done = perf_counter_ns()
+                phase = "prefill" if batch.is_prefilling_np[0] else "decode"
+                clock.append(
+                    (
+                        phase,
+                        before_ids - start,
+                        read_ns,
+                        after_ids - before_ids - read_ns,
+                        done - before_upload,
+                        done - start,
+                    )
+                )
         self.sample = TrialStats(
             len(ids),
             self.capacity,
@@ -358,6 +396,14 @@ class TrialWorker:
     def kvpp_trial_audit(self):
         return [(history, ids.tolist()) for history, ids in self._kvpp_trial.audit]
 
+    def kvpp_trial_prepare_clock(self, enabled):
+        trial = self._kvpp_trial
+        if trial.mode != "mirror" or trial.profile or trial.tracing:
+            raise RuntimeError("Prepare clock requires an isolated unprofiled mirror replay")
+        rows = trial.prepare_clock
+        trial.prepare_clock = [] if enabled else None
+        return rows
+
     def kvpp_trial_report(self):
         return [asdict(sample) for sample in self._kvpp_trial.samples]
 
@@ -380,7 +426,7 @@ class TrialWorker:
     def kvpp_trial_start_trace(self):
         self._kvpp_trial.trace = []
 
-    def kvpp_trial_profiler(self, directory):
+    def kvpp_trial_profiler(self, directory, offline=False):
         """Capture one isolated request on each worker, including the prefetch thread."""
         import torch_npu
 
@@ -401,9 +447,15 @@ class TrialWorker:
             return call
 
         api = torch_npu.profiler
+        if offline:
+            destination = Path(directory) / f"rank{trial.rank}"
+            destination.mkdir()
+            directory = str(destination)
         self._trial_profiler = api.profile(
             activities=[api.ProfilerActivity.CPU, api.ProfilerActivity.NPU],
-            on_trace_ready=api.tensorboard_trace_handler(directory, worker_name=f"rank{trial.rank}"),
+            on_trace_ready=api.tensorboard_trace_handler(
+                directory, worker_name=f"rank{trial.rank}", analyse_flag=not offline
+            ),
             experimental_config=api._ExperimentalConfig(profiler_level=api.ProfilerLevel.Level1),
         )
         probe = self.model_runner.kvpp.batch_probe
