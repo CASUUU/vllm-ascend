@@ -25,7 +25,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -376,6 +376,112 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
         assert reserved_pages == 0
     assert host.block_pool.get_num_free_blocks() == host_free
     assert manager.block_pool.get_num_free_blocks() == device_free
+
+
+@pytest.mark.parametrize(
+    ("usable", "order", "spare_tail", "cancel_b"),
+    [
+        pytest.param(6, "AB", False, False, id="six-import-reservation"),
+        pytest.param(7, "AB", False, False, id="seven-A-first"),
+        pytest.param(7, "BA", False, False, id="seven-B-first"),
+        pytest.param(8, "AB", False, False, id="eight-A-first"),
+        pytest.param(8, "BA", False, False, id="eight-B-first"),
+        pytest.param(7, "AB", True, False, id="seven-writable-tail"),
+        pytest.param(7, "A", False, True, id="seven-cancel-import"),
+    ],
+)
+def test_hisparse_host_tail_admission(usable, order, spare_tail, cancel_b):
+    """Probe #28592 at the cache manager boundary, without a scheduler or a model."""
+    # The private Host BlockPool consumes one null block. Keep device capacity ample.
+    config, cache = _cache_configs(host_blocks=usable + 1, device_blocks=64)
+    manager = _cache_manager(config, cache)
+    coordinator = get_hisparse_coordinator(manager)
+    host = coordinator.host_manager
+    assert host is not None
+    free = host.block_pool.get_num_free_blocks
+    assert free() == usable
+    boundary = 2 * host.block_size
+
+    def request(name, length):
+        return Request(name, list(range(length)), SamplingParams(max_tokens=4), None)
+
+    a = request("A", boundary - int(spare_tail))
+    b = request("B", boundary)
+    c = request("C", boundary - 1)
+
+    def trace(event, ok):
+        held = {name: len(host.req_to_blocks.get(name, ())) for name in "ABC"}
+        print(
+            f"host-tail usable={usable} order={order} {event} ok={ok} held={held} "
+            f"free={free()} reserved={coordinator.reserved_import_pages} "
+            f"device_free={manager.block_pool.get_num_free_blocks()}"
+        )
+        return ok
+
+    def start_import(req):
+        # The remote prefix leaves one prompt token. Only B's first decode
+        # token crosses a page boundary, so its outstanding reservation is one.
+        result = manager.allocate_slots(
+            req,
+            num_new_tokens=0,
+            num_external_computed_tokens=req.num_tokens - 1,
+            delay_cache_blocks=True,
+            full_sequence_must_fit=True,
+            num_decode_step_tokens=1,
+        )
+        return trace(f"import-{req.request_id}", result is not None)
+
+    assert manager.allocate_slots(a, num_new_tokens=a.num_tokens) is not None
+    a.status = RequestStatus.RUNNING
+    a.num_computed_tokens = a.num_tokens
+    a.append_output_token_ids(1)
+    assert start_import(b)
+    b.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert free() == usable - 4
+    assert coordinator.reserved_import_pages == 1
+
+    if cancel_b:
+        coordinator.finish_host_import("B", failed=True)
+        manager.free(b)
+        trace("cancel-B", True)
+        assert free() == usable - 2
+        assert coordinator.reserved_import_pages == 0
+
+    admitted = start_import(c)
+    assert free() == usable - (2 if cancel_b else 4) - 2 * int(admitted)
+    assert coordinator.reserved_import_pages == int(not cancel_b)
+    if not cancel_b:
+        coordinator.finish_host_import("B", failed=False)
+        # Acknowledge the restore as a single worker so no transfer lease
+        # survives cleanup. No device data is copied in this experiment.
+        command = coordinator.build_transfer_command()
+        assert command is not None
+        counts = {transfer.transfer_id: 1 for transfer in command.page_transfers}
+        coordinator.update_transfers(counts, counts)
+        b.status = RequestStatus.RUNNING
+        b.num_computed_tokens = boundary - 1
+        assert trace("resume-B", manager.allocate_slots(b, num_new_tokens=1) is not None)
+        b.num_computed_tokens = boundary
+        b.append_output_token_ids(1)
+
+    denied = []
+    for name in order:
+        req = a if name == "A" else b
+        result = manager.allocate_slots(req, num_new_tokens=1)
+        if not trace(f"decode-{name}", result is not None):
+            denied.append(name)
+
+    if admitted:
+        coordinator.finish_host_import("C", failed=True)
+        manager.free(c)
+    manager.free(a)
+    if not cancel_b:
+        manager.free(b)
+    trace("cleanup", True)
+    assert free() == usable
+    assert coordinator.reserved_import_pages == 0
+    assert not denied, f"C admitted={admitted}, subsequent Host tail allocation denied for {denied}"
+    assert admitted == (usable >= 8 or spare_tail or cancel_b)
 
 
 def test_hisparse_slab_padding_is_idempotent():
