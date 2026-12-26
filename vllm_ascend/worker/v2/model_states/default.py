@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import logging
 from collections.abc import Callable, Collection
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -30,6 +31,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
@@ -55,6 +57,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.kvpp_stats import BroadcastStats, count_history_blocks
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32
 
@@ -560,6 +563,38 @@ class AscendModelState(DefaultModelState):
         ):
             raise RuntimeError("Fine-grained projection / MLP TP require every DP rank on a captured graph.")
 
+    def _log_kvpp_activity(
+        self, batch: AscendInputBatch, tables: tuple[torch.Tensor, ...], config: KVCacheConfig
+    ) -> BroadcastStats | None:
+        n = batch.num_reqs
+        if not n or self.pcp_manager is not None or len(tables) != 1 or len(config.kv_cache_groups) != 1:
+            return None
+        if dist.get_rank() != 0:
+            return None
+        capacity = config.num_blocks
+        block_size = config.kv_cache_groups[0].block_size
+        # Diagnostic only. A single blocking D2H read can perturb scheduling.
+        sample = count_history_blocks(
+            batch.num_computed_tokens_np[:n], block_size, capacity, lambda width: tables[0][:n, :width].cpu().numpy()
+        )
+        if sample is None:
+            logger.debug("KVPP_ACTIVE invalid")
+            return None
+        active, refs = sample
+        prefills = np.count_nonzero(batch.is_prefilling_np[:n])
+        phase = "decode" if not prefills else "prefill" if prefills == n else "mixed"
+        logger.debug(
+            "KVPP_ACTIVE phase=%s reqs=%d block_size=%d active=%d total=%d refs=%d ratio=%.8f",
+            phase,
+            n,
+            block_size,
+            active,
+            capacity,
+            refs,
+            active / capacity,
+        )
+        return BroadcastStats(active, capacity)
+
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -618,6 +653,16 @@ class AscendModelState(DefaultModelState):
                 if self.pcp_manager is not None and not self.kvpp_is_dummy_run
                 else input_batch
             )
+            probe = getattr(self.kvpp_runtime, "batch_probe", None)
+            if probe is not None and not self.kvpp_is_dummy_run and not for_capture and not input_batch.is_dummy:
+                self.kvpp_runtime.scheduler.stats = probe(input_batch, block_tables)
+            elif (
+                logger.isEnabledFor(logging.DEBUG)
+                and not self.kvpp_is_dummy_run
+                and not for_capture
+                and not input_batch.is_dummy
+            ):
+                self.kvpp_runtime.scheduler.stats = self._log_kvpp_activity(input_batch, block_tables, kv_cache_config)
             self.kvpp_runtime.prepare_forward(
                 not self.kvpp_is_dummy_run
                 and bool(np.any(history_batch.num_computed_tokens_np[: history_batch.num_reqs] > 0))

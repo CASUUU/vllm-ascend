@@ -228,6 +228,22 @@ class TestKVPPRuntime(TestCase):
                     runtime.scheduler.wait_for_layer(main)
                 runtime.complete_forward()
 
+    def test_measured_prefetch_sums_one_forward(self):
+        transport = Mock()
+        transport.prefetch.side_effect = [(64, 2.5), (128, 3.5)]
+        scheduler = kvpp.KVPPScheduler(transport, ("a", "b"))
+        stats = kvpp.BroadcastStats(2, 8)
+        scheduler.stats = stats
+        scheduler.schedule_forward(True)
+        with patch.object(kvpp, "perf_counter_ns", side_effect=[1000, 2000, 3000, 6500]):
+            for layer in ("a", "b"):
+                self.executor.run_next()
+                scheduler.wait_for_layer(layer)
+        scheduler.complete_forward()
+        self.assertEqual((stats.calls, stats.payload, stats.active_bytes), (2, 192, 48))
+        self.assertEqual((stats.broadcast_us, stats.host_wait_us), (6, 4.5))
+        self.assertIsNone(scheduler.stats)
+
     def test_prefetch_one_layer_ahead_across_forwards(self):
         names = tuple(layer_name(i) for i in range(3))
         transport = Mock()

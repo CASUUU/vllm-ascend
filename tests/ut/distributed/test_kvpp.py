@@ -11,6 +11,24 @@ from vllm_ascend.distributed import kvpp
 
 
 class TestBroadcastKVPPTransport(TestCase):
+    def test_measurement_reads_elapsed_time_after_completion(self):
+        group = SimpleNamespace(ranks=[4, 9], device_group=object())
+        transport = kvpp.BroadcastKVPPTransport(group, {"layer": 0}, {"layer": torch.zeros(12, dtype=torch.int8)})
+        start, done = Mock(), Mock()
+
+        def elapsed(end):
+            self.assertIs(end, done)
+            done.synchronize.assert_called_once_with()
+            return 0.125
+
+        start.elapsed_time.side_effect = elapsed
+        with (
+            patch.object(torch.npu, "stream", return_value=nullcontext()),
+            patch.object(torch.npu, "Event", side_effect=[start, done]),
+            patch.object(kvpp.dist, "broadcast"),
+        ):
+            self.assertEqual(transport.prefetch("layer", object(), Mock(), measure=True), (12, 125.0))
+
     def test_full_layer_broadcast_completes_before_future(self):
         for owner, source in ((0, 4), (1, 9)):
             with self.subTest(owner=owner, source=source):
