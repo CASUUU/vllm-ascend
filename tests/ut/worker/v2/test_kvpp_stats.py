@@ -7,12 +7,92 @@ import numpy as np
 import torch
 
 from tools.profiling.kvpp_abc import ABLATIONS, stream
-from tools.profiling.kvpp_trial import TrialTransport, TrialWorker, copy_blocks, planes, validation_target
+from tools.profiling.kvpp_d1 import allowed_ids, idle_pairs, run_group
+from tools.profiling.kvpp_trial import (
+    TrialBlockMirror,
+    TrialTransport,
+    TrialWorker,
+    copy_blocks,
+    planes,
+    validation_target,
+)
 from tools.profiling.run_kvpp_trial import check_pair, check_tokens, compare_runs, report
 from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block_ids
 
 
 class TestKVPPStats(TestCase):
+    def test_d1_mirror_follows_request_slots_and_overwrites(self):
+        counts = np.zeros((1, 3), dtype=int)
+
+        def write(index, groups, overwrite):
+            counts[0, index] = (0 if overwrite else counts[0, index]) + len(groups[0])
+
+        tables = SimpleNamespace(block_sizes=[128], num_blocks=SimpleNamespace(np=counts), append_block_ids=write)
+        mirror = TrialBlockMirror(tables, 3)
+        tables.append_block_ids(1, ([7, 2],), True)
+        tables.append_block_ids(2, ([3],), True)
+        tables.append_block_ids(1, ([5],), False)
+        batch = SimpleNamespace(num_reqs=2, idx_mapping_np=np.array([2, 1, 0]))
+        self.assertEqual(mirror.read(batch, 3).tolist(), [[3, 0, 0], [7, 2, 5]])
+        tables.append_block_ids(1, ([6],), True)
+        tables.redirect_writes_to_null_block = True
+        tables.append_block_ids(2, ([4],), True)
+        self.assertEqual(mirror.read(batch, 3).tolist(), [[0, 0, 0], [6, 0, 0]])
+
+    def test_d1_fast_avoids_readback_and_checks_guarded_history(self):
+        t = TrialTransport.__new__(TrialTransport)
+        t.mode, t.profile, t.tracing, t.trace = "fast", False, False, None
+        t.capacity, t.block_size, t.widths = 8, 128, {"layer": 2}
+        t.buffer = torch.empty(8)
+        t.host_ids, t.device_ids = torch.empty(4, dtype=torch.long), torch.empty(4, dtype=torch.long)
+        t.audit, t.samples = [], []
+        t.mirror, t.agree = Mock(), Mock()
+        t.mirror.read.return_value = np.array([[5, 1]])
+        batch = SimpleNamespace(num_reqs=1, num_computed_tokens_np=np.array([129]), is_prefilling_np=np.array([False]))
+        t.prepare(batch, ())
+        self.assertEqual(t.ids.tolist(), [1, 5])
+        self.assertEqual(t.ids.data_ptr(), t.device_ids.data_ptr())
+        self.assertEqual(TrialWorker.kvpp_trial_audit(SimpleNamespace(_kvpp_trial=t)), [(129, [1, 5])])
+        batch.num_computed_tokens_np[0] = 0
+        t.prepare(batch, ())
+        self.assertIsNone(t.ids)
+        t.agree.assert_not_called()
+        batch.num_computed_tokens_np[0] = 129
+        t.profile = True
+        with self.assertRaisesRegex(RuntimeError, "mirror differs"):
+            t.prepare(batch, (torch.tensor([[5, 3]]),))
+
+    def test_d1_only_visible_idle_healthy_pairs(self):
+        mapping = "NPU ID  Chip ID  Chip Logic ID  Chip Phy-ID  Chip Name\n7 0 14 14 Ascend910\n7 1 15 15 Ascend910"
+        status = """| Chip Phy-ID | Bus-Id | AICore(%) Memory-Usage(MB) HBM-Usage(MB) |
+| 7 Ascend910 | OK | 90 |
+| 0 14 | 0000:91:00.0 | 0 0 / 0 3072 / 65536 |
+| 7 Ascend910 | OK | 90 |
+| 1 15 | 0000:92:00.0 | 0 0 / 0 3131 / 65536 |
+| NPU Chip | Process id | Process name |
+| No running processes found in NPU 7 |"""
+        visible = allowed_ids(None, {})
+        self.assertEqual(idle_pairs(mapping, status, visible), [(14, 15)])
+        mask = allowed_ids("0,1,14,15", {"ASCEND_RT_VISIBLE_DEVICES": "0,1,14"})
+        self.assertEqual(idle_pairs(mapping, status, mask), [])
+        for old, new in [
+            ("OK", "Alarm"),
+            ("3131", "5027"),
+            ("0 0 /", "8 0 /"),
+            ("NPU 7 |", "NPU 7 |\n| 7 1 | 42 | job |"),
+        ]:
+            with self.subTest(new=new):
+                self.assertEqual(idle_pairs(mapping, status.replace(old, new), visible), [])
+        for data, info in [(mapping.replace("15 15", "15 11"), status), (mapping, status.split("Process id")[0])]:
+            with self.assertRaises(RuntimeError):
+                idle_pairs(data, info, visible)
+
+    def test_d1_recheck_does_not_launch_after_pair_becomes_busy(self):
+        with patch("tools.profiling.kvpp_d1.launch") as launch:
+            result = run_group(None, ("A", 64), (0, 1), Mock(wait=Mock(return_value=False)), lambda: [(2, 3)])
+        self.assertIsNone(result)
+        launch.assert_not_called()
+
     def test_incremental_latency_excludes_prefill_from_intervals(self):
         engine = Mock()
         engine.has_unfinished_requests.side_effect = [True, True, True, False]

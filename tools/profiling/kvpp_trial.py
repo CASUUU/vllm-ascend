@@ -6,12 +6,44 @@ from dataclasses import asdict, dataclass
 from time import perf_counter_ns
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.parallel_state import get_kvpp_group
 from vllm_ascend.worker.v2.kvpp_stats import BroadcastStats, history_block_ids
+
+LOCAL_IDS = ("local", "mirror", "fast")
+ACTIVE_TRIALS = ("active", "cold", *LOCAL_IDS)
+
+
+class TrialBlockMirror:
+    """Intercept writes only on this offline engine's one TP-only BlockTables instance."""
+
+    def __init__(self, tables, row_width):
+        if len(tables.block_sizes) != 1 or getattr(tables, "blocks_per_kv_block", [1])[0] != 1:
+            raise ValueError("4D requires one manager block per kernel block")
+        self.tables = tables
+        self.write = tables.append_block_ids
+        self.rows = np.zeros((tables.num_blocks.np.shape[1], row_width), dtype=np.int64)
+        tables.append_block_ids = self.append
+
+    def append(self, req_index, new_block_ids, overwrite):
+        start = 0 if overwrite else int(self.tables.num_blocks.np[0, req_index])
+        blocks = new_block_ids[0]
+        end = start + len(blocks)
+        if not 0 <= start <= end <= self.rows.shape[1]:
+            raise ValueError("4D mirror write outside request capacity")
+        self.write(req_index, new_block_ids, overwrite)
+        row = self.rows[req_index]
+        if overwrite:
+            row.fill(0)
+        row[start:end] = 0 if getattr(self.tables, "redirect_writes_to_null_block", False) else blocks
+
+    def read(self, batch, width):
+        indices = batch.idx_mapping_np[: batch.num_reqs]
+        return self.rows[indices, :width]
 
 
 @dataclass
@@ -111,6 +143,8 @@ class TrialTransport:
             raise ValueError("Trial requires 128-token blocks and a 512 or 4224 token limit")
         max_rows = min(self.capacity, runner.vllm_config.scheduler_config.max_num_seqs * (limit // self.block_size))
         self.buffer = next(iter(self.views.values()))[0].new_empty(max_rows * max(self.widths.values()))
+        self.mirror = None
+        self.host_ids = self.device_ids = None
         self.samples: list[TrialStats] = []
         self.trace: list[tuple] | None = None
         self.tracing = False
@@ -122,17 +156,46 @@ class TrialTransport:
         if peers[0] != peers[1]:
             raise RuntimeError("KVPP rank disagreement before broadcast")
 
+    def prepare_d1(self, runner, mode):
+        if mode in ("mirror", "fast") and self.mirror is None:
+            width = runner.vllm_config.model_config.max_model_len // self.block_size
+            self.mirror = TrialBlockMirror(runner.block_tables, width)
+        if mode == "fast" and self.host_ids is None:
+            size = self.buffer.numel() // max(self.widths.values())
+            self.host_ids = torch.empty(size, dtype=torch.long, pin_memory=True)
+            self.device_ids = torch.empty_like(self.host_ids, device=self.buffer.device)
+
+    def upload(self, ids):
+        # The last layer's prefetch completes (done.synchronize) before the
+        # next forward can rewrite either buffer. Keep this contract in 4D-1.
+        n = ids.size
+        self.host_ids[:n].numpy()[:] = ids
+        self.ids = self.device_ids[:n]
+        self.ids.copy_(self.host_ids[:n], non_blocking=True)
+
     def prepare(self, batch, tables):
         start = perf_counter_ns()
         n = batch.num_reqs
         history = batch.num_computed_tokens_np[:n]
+        if self.mode in ("cold", *LOCAL_IDS):
+            if n != 1:
+                raise ValueError("4D-1 is restricted to single-request TP2 replay")
+            if not self.profile and history[0] == 0:
+                self.ids = None
+                return None
         # M1 stops immediately after the same bounded read used by the index path.
         if self.mode == "read" and not self.profile:
             width = int((history.max(initial=0) + self.block_size - 1) // self.block_size)
             if width:
                 tables[0][:n, :width].cpu().numpy()
             return None
-        if self.tracing:
+        if self.mode in ("mirror", "fast"):
+            result = history_block_ids(history, self.block_size, self.capacity, lambda w: self.mirror.read(batch, w))
+            if self.profile:
+                width = int((history[0] + self.block_size - 1) // self.block_size)
+                if width and not np.array_equal(self.mirror.read(batch, width), tables[0][:n, :width].cpu().numpy()):
+                    raise RuntimeError("4D host mirror differs from gathered device history")
+        elif self.tracing:
             width = int((history.max(initial=0) + self.block_size - 1) // self.block_size)
             with torch.profiler.record_function("KVPP::ReadBlockTable"):
                 host = tables[0][:n, :width].cpu().numpy() if width else None
@@ -142,12 +205,13 @@ class TrialTransport:
             result = history_block_ids(
                 history, self.block_size, self.capacity, lambda width: tables[0][:n, :width].cpu().numpy()
             )
-        ids = None if result is None else result[0].tolist()
+        local = self.mode in LOCAL_IDS and not self.profile
+        ids = None if result is None else (result[0] if local and self.mode == "fast" else result[0].tolist())
         # M2 never changes the collective and intentionally omits the host check.
         if self.tracing:
             with torch.profiler.record_function("KVPP::RankCheck"):
                 self.agree((self.mode, ids))
-        elif self.mode != "index" or self.profile:
+        elif not local and (self.mode != "index" or self.profile):
             self.agree((self.mode, ids))
         if result is None or ids is None:
             raise ValueError("Invalid history table")
@@ -166,14 +230,19 @@ class TrialTransport:
                     [row[: int(count)].tolist() for row, count in zip(rows, counts, strict=True)],
                 )
             )
-        selected = bool(ids) and (
-            self.mode in ("active", "validate") or (self.mode == "auto" and len(ids) / self.capacity < 0.30)
+        if local:
+            # Compare exact ordered IDs across ranks outside the timed requests.
+            self.audit.append((int(history[0]), result[0]))
+        selected = len(ids) > 0 and (
+            self.mode in (*ACTIVE_TRIALS, "validate") or (self.mode == "auto" and len(ids) / self.capacity < 0.30)
         )
         self.ids = None
-        if selected or (ids and self.mode in ("upload", "copy")):
+        if selected or (len(ids) and self.mode in ("upload", "copy")):
             if len(ids) * max(self.widths.values()) > self.buffer.numel():
                 raise ValueError("Exceeded trial scratch capacity")
-            if self.tracing:
+            if self.mode == "fast":
+                self.upload(result[0])
+            elif self.tracing:
                 with torch.profiler.record_function("KVPP::UploadIDs"):
                     self.ids = torch.tensor(ids, dtype=torch.long, device=self.buffer.device)
             else:
@@ -269,6 +338,9 @@ class TrialWorker:
         trial.agree((mode, profile))
         trial.mode = mode
         trial.profile = profile
+        trial.audit = []
+        if mode in LOCAL_IDS:
+            trial.prepare_d1(runner, mode)
         trial.samples.clear()
         trial.trace = None
         if mode == "copy" and trial.shadow is None:
@@ -279,9 +351,12 @@ class TrialWorker:
                 parts = scratch[: sum(lengths)].split(lengths)
                 trial.shadow[name] = [p.view_as(v) for p, v in zip(parts, views, strict=True)]
             trial.buffer.zero_()
-        runtime.scheduler.transport = trial if mode in ("active", "auto", "validate", "copy") else trial.original
+        runtime.scheduler.transport = trial if mode in (*ACTIVE_TRIALS, "auto", "validate", "copy") else trial.original
         runtime.batch_probe = None if mode == "full" and not profile else trial.prepare
         return trial.capacity, len(trial.views), sum(trial.widths.values())
+
+    def kvpp_trial_audit(self):
+        return [(history, ids.tolist()) for history, ids in self._kvpp_trial.audit]
 
     def kvpp_trial_report(self):
         return [asdict(sample) for sample in self._kvpp_trial.samples]

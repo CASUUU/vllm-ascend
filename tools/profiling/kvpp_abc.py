@@ -17,6 +17,7 @@ from tools.profiling.run_kvpp_trial import check_tokens, prompts, report, requir
 
 ABLATIONS = ("full", "read", "index", "rank", "upload", "copy", "active")
 REPEATS = 5
+D1_MODES = ("cold", "local", "mirror", "fast")
 
 
 def stream(engine, request_id, prompt, params):
@@ -73,7 +74,7 @@ def diagnostic(llm, mode, prompt, params, cached):
     traces = rpc("kvpp_trial_trace")
     require(len(traces) == 2 and traces[0] and traces[0] == traces[1], "Rank trace mismatch")
     require(traces[0][0][0] == [cached], "Unexpected initial history length")
-    stats = report(rows, mode, layout[0])
+    stats = report(rows, "active" if mode in D1_MODES else mode, layout[0])
     return list(answer.outputs[0].token_ids), traces[0], stats
 
 
@@ -92,9 +93,13 @@ def timed_case(llm, stage, mode, length, output, sampling, delta_kind):
             require(llm.reset_prefix_cache(), "Could not reset prefix cache")
             llm.generate(batch[:1], params(1), use_tqdm=False)
 
-    llm.collective_rpc("kvpp_trial_mode", args=(mode, False))
+    # In 4D, guard the warmup before allowing any timed local-only ID generation.
+    guarded = mode in D1_MODES
+    llm.collective_rpc("kvpp_trial_mode", args=(mode, guarded))
     outputs, runs = [], []
     for i in range(REPEATS + 1):
+        if guarded and i == 1:
+            llm.collective_rpc("kvpp_trial_mode", args=(mode, False))
         seed()
         if stage == "A":
             options = params(output)
@@ -111,6 +116,9 @@ def timed_case(llm, stage, mode, length, output, sampling, delta_kind):
         outputs.append(tokens)
         if i:
             runs.append(metrics)
+    if mode in ("local", "mirror", "fast"):
+        audit = llm.collective_rpc("kvpp_trial_audit")
+        require(len(audit) == 2 and audit[0] and audit[0] == audit[1], "Timed rank history mismatch")
     seed()
     final, trace, diag = diagnostic(llm, mode, prompt, params(output), 256 if shared else 0)
     require(len(final) == output, "Incomplete diagnostic output")
@@ -202,7 +210,7 @@ def compare(modes, key):
     return result
 
 
-def launch(args, stage, blocks, label):
+def launch(args, stage, blocks, label, *, env=None):
     mode = "full" if label == "repeat" else label
     name = f"{stage}-{blocks}-{label}"
     print("Starting", name, flush=True)
@@ -226,7 +234,7 @@ def launch(args, stage, blocks, label):
             str(result),
         ]
         with (args.out / f"{name}.log").open("w") as log:
-            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=3600)
+            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=3600, env=env)
         require(completed.returncode == 0, f"STOP {name}, inspect local log")
         return json.loads(result.read_text())
 
@@ -260,7 +268,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="Skip completed groups in the same experiment directory")
     parser.add_argument("--stage", choices=("A", "B12", "B3", "B4", "C"), help=argparse.SUPPRESS)
-    parser.add_argument("--mode", choices=ABLATIONS, help=argparse.SUPPRESS)
+    parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES), help=argparse.SUPPRESS)
     parser.add_argument("--blocks", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
