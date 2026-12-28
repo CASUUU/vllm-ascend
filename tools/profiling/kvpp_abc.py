@@ -190,6 +190,7 @@ def child(args):
     from vllm import LLM, SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
+    diagnostic = args.stage in ("replay1", "replay2", "shadow")
     limit = 4224 if args.stage == "B4" else 512
     max_seqs = 16 if args.blocks == 64 else 4
     llm = LLM(
@@ -200,9 +201,9 @@ def child(args):
         distributed_executor_backend="mp",
         enforce_eager=True,
         async_scheduling=False,
-        max_model_len=limit,
-        max_num_seqs=max_seqs,
-        max_num_batched_tokens=128,
+        max_model_len=132096 if diagnostic else limit,
+        max_num_seqs=32 if diagnostic else max_seqs,
+        max_num_batched_tokens=8192 if diagnostic else 128,
         block_size=128,
         num_gpu_blocks_override=args.blocks,
         enable_prefix_caching=args.stage == "B3",
@@ -213,6 +214,10 @@ def child(args):
         additional_config={"enable_kvpp": True},
         worker_extension_cls="tools.profiling.kvpp_trial.TrialWorker",
     )
+    if diagnostic:
+        from tools.profiling.kvpp_correctness import replay
+
+        return replay(llm, args, SamplingParams)
     if args.mode == "probe":
         require(args.blocks == 64 and args.stage == "A", "Probe requires a 64-block scratch layout")
         llm.collective_rpc("kvpp_trial_mode", args=("mirror", False))
@@ -295,7 +300,7 @@ def launch(args, stage, blocks, label, *, env=None):
                 command,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                timeout=14400 if stage.startswith("long") else 3600,
+                timeout=43200 if stage == "shadow" else 14400 if stage.startswith(("long", "replay")) else 3600,
                 env=env,
             )
         require(completed.returncode == 0, f"STOP {name}, inspect local log")
@@ -331,7 +336,9 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="Skip completed groups in the same experiment directory")
     parser.add_argument(
-        "--stage", choices=("A", "B12", "B3", "B4", "C", "clock", "raw", "long", "long_trace"), help=argparse.SUPPRESS
+        "--stage",
+        choices=("A", "B12", "B3", "B4", "C", "clock", "raw", "long", "long_trace", "replay1", "replay2", "shadow"),
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES, *D23_MODES, "probe"), help=argparse.SUPPRESS)
     parser.add_argument("--blocks", type=int, help=argparse.SUPPRESS)

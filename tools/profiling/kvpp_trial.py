@@ -119,6 +119,34 @@ def validation_target(views, receiver):
     return [view.bitwise_not() if receiver else view.clone() for view in views]
 
 
+def verify_planes(actual, reference, active):
+    """Compare every byte on device with bounded temporaries, including inactive sentinel rows."""
+    checks = []
+    for dst, src in zip(actual, reference, strict=True):
+        rows = max(1, (64 << 20) // src.shape[1])
+        for offset in range(0, len(src), rows):
+            region = slice(offset, offset + rows)
+            block = src[region]
+            expected = torch.where(active[region, None], block, block.bitwise_not())
+            checks.append((dst[region] == expected).all())
+    return bool(torch.stack(checks).all().item())
+
+
+def reference_ids(history, block_size, capacity, device_rows, mirror_rows):
+    """Walk the device table one request at a time, independently of the selector and its reuse key."""
+    chunks = []
+    for i, length in enumerate(history):
+        count = (int(length) + block_size - 1) // block_size
+        row = device_rows[i, :count]
+        if len(row) != count or not np.array_equal(row, mirror_rows[i, :count]):
+            raise RuntimeError("Device and mirror history differ")
+        chunks.append(row)
+    ids = np.sort(np.concatenate(chunks).astype(np.int64))
+    if len(ids) and (ids[0] <= 0 or ids[-1] >= capacity or np.any(ids[1:] == ids[:-1])):
+        raise RuntimeError("Invalid or shared history with prefix caching disabled")
+    return ids
+
+
 def scatter_ops():
     # Load Ascend dispatchers only inside initialized NPU trial workers.
     import torch_npu
@@ -204,6 +232,7 @@ class TrialTransport:
     reuse = False
     scatter_op = None
     long_batch = False
+    verify_long = False
 
     def __init__(self, runner):
         self.original = runner.kvpp.scheduler.transport
@@ -243,11 +272,11 @@ class TrialTransport:
         self.tracing = False
         self.shadow = None
 
-    def agree(self, value):
+    def agree(self, value, context="before broadcast"):
         peers: list[Any] = [None, None]
         dist.all_gather_object(peers, value, group=self.group.cpu_group)
         if peers[0] != peers[1]:
-            raise RuntimeError("KVPP rank disagreement before broadcast")
+            raise RuntimeError(f"KVPP rank disagreement {context}")
 
     def prepare_d1(self, runner, mode):
         if mode in ("mirror", "fast") and self.mirror is None:
@@ -281,6 +310,32 @@ class TrialTransport:
         )
         if self.mode == "mirror":
             self.prepare(batch, tables)
+        if self.verify_long:
+            self.verify_selection(batch, tables[0])
+
+    def verify_selection(self, batch, table):
+        history = batch.num_computed_tokens_np[: batch.num_reqs]
+        if not history.any():
+            if self.ids is not None:
+                raise RuntimeError("Unexpected active IDs without history")
+            return
+        width = (int(history.max()) + self.block_size - 1) // self.block_size
+        rows = table[: batch.num_reqs, :width].cpu().numpy()
+        expected = reference_ids(history, self.block_size, self.capacity, rows, self.mirror.read(batch, width))
+        valid = self.ids is not None and np.array_equal(self.ids.cpu().numpy(), expected)
+        self.agree((valid, sha256(expected.tobytes()).hexdigest()))
+        if not valid:
+            raise RuntimeError(f"Incorrect uploaded or reused IDs at forward {len(self.schedule)}")
+        mask = np.zeros(self.capacity, dtype=bool)
+        mask[expected] = True
+        self.byte_mask = torch.from_numpy(mask).to(device=self.buffer.device)
+        if batch.is_prefilling_np[: batch.num_reqs].any():
+            phase = "mixed" if not batch.is_prefilling_np[: batch.num_reqs].all() else "prefill"
+        else:
+            phase = "decode"
+            if np.any(history % self.block_size == 0):
+                self.coverage["boundary"] += 1
+        self.coverage[phase] += 1
 
     def reuse_key(self, batch, history):
         """Require all scheduled rows to advance together with the same physical mapping."""
@@ -455,13 +510,15 @@ class TrialTransport:
         packed = self.buffer[: ids.numel() * self.widths[layer_name]]
         validate = self.mode == "validate"
         payload = self.original._layer_buffers[layer_name] if self.mode == "copy" else packed
-        if validate:
+        if validate or self.verify_long:
             self.original.prefetch(layer_name, cache_ready, transfer_stream)
         with torch.npu.stream(transfer_stream):
             transfer_stream.wait_event(cache_ready)
             # Attention consumes the full reference in validate. Only active/auto
             # scatter into live scratch and exercise selective inference.
             target = validation_target(views, self.rank != owner) if validate else views
+            if self.verify_long and self.rank != owner:
+                target = validation_target(views, True)
             if self.mode == "copy":
                 # M5 broadcasts real full KV and scatters dummy bytes only to private storage.
                 target = self.shadow[layer_name]
@@ -490,6 +547,13 @@ class TrialTransport:
             done = marks[3] if measure else torch.npu.Event()
             done.record(transfer_stream)
         done.synchronize()
+        if self.verify_long:
+            with torch.npu.stream(transfer_stream):
+                valid = self.rank == owner or verify_planes(target, views, self.byte_mask)
+            self.agree(valid, f"checking shadow bytes at forward {len(self.schedule)} layer {layer_name}")
+            if not valid:
+                raise RuntimeError(f"Shadow KV mismatch at forward {len(self.schedule)} layer {layer_name}")
+            self.sample.verified += 1
         if validate:
             # Independent CPU indexing also catches a consistent permutation on both devices.
             rows = ids.cpu().numpy()
@@ -518,14 +582,18 @@ class TrialWorker:
     """Install only in the isolated LLM process created by the experiment driver."""
 
     def kvpp_trial_mode(self, mode: str, profile: bool, long_batch: bool = False):
-        if long_batch and mode not in ("full", "native_reuse"):
-            raise ValueError("Expected Full or native scatter with reuse for long bursts")
+        if long_batch and mode not in ("full", "native", "native_reuse", "shadow"):
+            raise ValueError("Unexpected long-context trial mode")
         runner = self.model_runner
         runtime = runner.kvpp
         if not hasattr(self, "_kvpp_trial"):
             self._kvpp_trial = TrialTransport(runner)
         trial = self._kvpp_trial
         trial.agree((mode, profile, long_batch))
+        trial.verify_long = long_batch and mode == "shadow"
+        if trial.verify_long:
+            trial.coverage = dict(prefill=0, mixed=0, decode=0, boundary=0)
+            mode = "native_reuse"
         trial.long_batch = long_batch
         trial.previous = None
         trial.hits = trial.decode_steps = 0
@@ -624,8 +692,18 @@ class TrialWorker:
                 prefill.append(expected)
         if next(audit, None) is not None:
             raise RuntimeError("Unexpected extra history sample")
+        verification = None
+        if trial.verify_long:
+            layers = len(trial.views)
+            if len(trial.samples) != sum(bool(any(step[0])) for step in trial.schedule) or any(
+                sample.verified != layers for sample in trial.samples
+            ):
+                raise RuntimeError("Incomplete per-layer validation")
+            verification = dict(**trial.coverage, verified=layers * len(trial.samples))
         return dict(
+            verification=verification,
             schedule=schedule.hexdigest(),
+            shape=sha256(repr([(x[0], x[2], x[4]) for x in trial.schedule]).encode()).hexdigest(),
             ids=ids.hexdigest(),
             active=decode,
             intervals_ns=intervals,

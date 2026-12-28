@@ -177,6 +177,8 @@ def analyse(root, modes=("full", "mirror")):
 def run_experiment(bench, experiment, description, *, phases=("plan", "bench"), analyser=None):
     parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--model")
+    if experiment == "long-correctness":
+        parser.add_argument("--previous", type=Path, help="Local AISBench run directory for the original inputs")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--phase", choices=phases, default="bench")
     parser.add_argument("--devices", help="Optional subset of 0..15, comma-separated")

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from tools.profiling.kvpp_abc import ABLATIONS, stream
+from tools.profiling.kvpp_correctness import compare
 from tools.profiling.kvpp_d1 import allowed_ids, idle_pairs, run_group, run_modes
 from tools.profiling.kvpp_long import digest, worker_stats
 from tools.profiling.kvpp_mirror import clock_summary, select_scatter
@@ -22,14 +23,55 @@ from tools.profiling.kvpp_trial import (
     check_long_offsets,
     copy_blocks,
     planes,
+    reference_ids,
     scatter_probe,
     validation_target,
+    verify_planes,
 )
 from tools.profiling.run_kvpp_trial import check_pair, check_tokens, compare_runs, report
 from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block_ids
 
 
 class TestKVPPStats(TestCase):
+    def test_shadow_reference_excludes_new_rows_and_rejects_a_stale_mirror(self):
+        history = [128, 129, 0]
+        rows = np.array([[5, 11], [3, 9], [1, 2]])
+        mirror = rows.copy()
+        mirror[0, 1] = 4
+        self.assertEqual(reference_ids(history, 128, 12, rows, mirror).tolist(), [3, 5, 9])
+        mirror[1, 1] = 4
+        with self.assertRaisesRegex(RuntimeError, "mirror"):
+            reference_ids(history, 128, 12, rows, mirror)
+
+    def test_shadow_detects_wrong_active_and_inactive_bytes(self):
+        active = torch.tensor([False, True, False, True])
+        views = [torch.arange(4 * w, dtype=torch.int8).view(4, w) for w in (5, 7)]
+        target = validation_target(views, True)
+        for dst, src in zip(target, views, strict=True):
+            dst[active] = src[active]
+        self.assertTrue(verify_planes(target, views, active))
+        for row in (0, 1, 2, 3):
+            target[1][row, -1] ^= 1
+            self.assertFalse(verify_planes(target, views, active))
+            target[1][row, -1] ^= 1
+
+    def test_drift_compares_first_token_and_exclusive_prefix_boundaries(self):
+        baseline = dict(
+            tokens=[[2] * 1024 for _ in range(32)],
+            margins=[[0.25] * 1024] * 32,
+            layout=[36864],
+            schedule="a",
+            shape="s",
+            ids="i",
+        )
+        out = [row.copy() for row in baseline["tokens"]]
+        out[0][16], out[1][0], out[1][1] = 3, 4, 4
+        result = compare(baseline, dict(baseline, tokens=out, schedule="b"))
+        self.assertEqual(result["prefix_matches"], [31, 31, 30, 30, 30])
+        self.assertEqual([x["step"] for x in result["first"]], [0, 16])
+        self.assertTrue(result["shape_same"])
+        self.assertFalse(result["schedule_same"])
+
     def test_scatter_probe_checks_untouched_bytes_and_both_ranks(self):
         views = [torch.zeros((64, w), dtype=torch.int8) for w in (9, 17)]
 

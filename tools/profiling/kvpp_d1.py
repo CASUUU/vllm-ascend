@@ -165,27 +165,33 @@ def brief(summary):
     return "\n".join(lines)
 
 
+def launch_on_pair(args, stage, blocks, label, pair, stop, probe):
+    # Allow the previous process to release memory. Never migrate part of a comparison.
+    for _ in range(6):
+        if stop.wait(2):
+            return None
+        if pair in probe():
+            break
+    else:
+        print("DEFER", stage, blocks, pair, flush=True)
+        return None
+    if stop.is_set():
+        return None
+    env = os.environ.copy()
+    env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, pair))
+    env.setdefault("HCCL_IF_BASE_PORT", str(51000 + min(pair) * 100))
+    with TemporaryDirectory(prefix="kvpp-") as rpc:
+        env["VLLM_RPC_BASE_PATH"] = rpc
+        return launch(args, stage, blocks, label, env=env)
+
+
 def run_modes(args, stage, blocks, labels, pair, stop, probe):
     name = f"{stage}-{blocks}"
     modes = {}
     for label in labels:
-        # Allow the previous process to release memory. Never migrate part of a comparison.
-        for _ in range(6):
-            if stop.wait(2):
-                return None
-            if pair in probe():
-                break
-        else:
-            print("DEFER", name, pair, flush=True)
+        rows = launch_on_pair(args, stage, blocks, label, pair, stop, probe)
+        if rows is None:
             return None
-        if stop.is_set():
-            return None
-        env = os.environ.copy()
-        env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, pair))
-        env.setdefault("HCCL_IF_BASE_PORT", str(51000 + min(pair) * 100))
-        with TemporaryDirectory(prefix="kvpp-") as rpc:
-            env["VLLM_RPC_BASE_PATH"] = rpc
-            rows = launch(args, stage, blocks, label, env=env)
         modes[label] = rows
         if "full" in modes:
             for other in modes if label == "full" else [label]:
@@ -205,7 +211,7 @@ def run_group(args, job, pair, stop, probe):
     return dict(devices=pair, summary=summarize(modes)) if modes else None
 
 
-def schedule(args, summary, *, groups=GROUPS, worker=run_group):
+def schedule(args, summary, *, groups=GROUPS, worker=run_group, failures=None):
     pending = [job for job in groups if f"{job[0]}-{job[1]}" not in summary]
     running = {}
     stop, probe_lock = Event(), Lock()
@@ -238,6 +244,12 @@ def schedule(args, summary, *, groups=GROUPS, worker=run_group):
                 for completed in done:
                     job, lease = running.pop(completed)
                     lease.close()
+                    if failures is not None and completed.exception() is not None:
+                        name = f"{job[0]}-{job[1]}"
+                        failures[name] = str(completed.exception())
+                        print("FAILED", name, failures[name], flush=True)
+                        since = monotonic()
+                        continue
                     result = completed.result()
                     if result is None:
                         deferred[job] = deferred.get(job, 0) + 1
@@ -249,7 +261,10 @@ def schedule(args, summary, *, groups=GROUPS, worker=run_group):
                     temp = args.out / "summary.tmp"
                     temp.write_text(json.dumps(summary, indent=2))
                     temp.replace(args.out / "summary.json")
-                    print("PASS", name, json.dumps(result), flush=True)
+                    if failures is not None:
+                        print("COLLECTED", name, flush=True)
+                    else:
+                        print("PASS", name, json.dumps(result), flush=True)
                     since = monotonic()
         finally:
             stop.set()
