@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline KVPP Mirror comparisons. Add --combined for the joint 4D-2/3 experiment."""
+"""Joint KVPP scatter and decode ID reuse trials with offline trace analysis."""
 
 import argparse
 import json
@@ -20,11 +20,6 @@ from tools.profiling.run_kvpp_trial import require
 
 SIZES = (64, 256, 1024, 4096)
 CLOCK_FIELDS = ("history", "table", "build_ids", "upload_call", "total")
-
-
-def order(size, round_index):
-    # Counterbalance the extra Full-first round across the four sizes.
-    return ("full", "mirror") if (SIZES.index(size) + round_index) % 2 == 0 else ("mirror", "full")
 
 
 def clock_summary(ranks):
@@ -58,52 +53,8 @@ def comparison(modes):
     return result
 
 
-def paired_group(args, job, pair, stop, probe):
-    stage, size = job
-    rounds = []
-    for index in range(3 if stage == "A" else 1):
-        run = copy(args)
-        run.out = args.out / f"{stage}-{size}-r{index + 1}"
-        run.out.mkdir(exist_ok=True)
-        if stage == "raw":
-            run.out = Path(mkdtemp(dir=run.out))
-        labels = order(size, index)
-        workload = "clock" if stage in ("A", "serial") else stage
-        modes = run_modes(run, workload, size, labels, pair, stop, probe)
-        if not modes:
-            return None
-        if stage == "raw":
-            return dict(devices=pair, path=str(run.out.relative_to(args.out)))
-        rounds.append(dict(order=labels, cases=comparison(modes)))
-    return dict(devices=pair, rounds=rounds)
-
-
 def arrow(pair):
     return ">".join(f"{x:.2f}" for x in pair)
-
-
-def brief(summary):
-    lines = []
-    for size in SIZES:
-        rounds = summary[f"A-{size}"]["rounds"]
-        cases = [r["cases"]["384x128"] for r in rounds]
-        pct = [case["tps_pct"] for case in cases]
-        short = median(r["cases"]["384x16"]["tps_pct"] for r in rounds)
-        samples = [rank["decode"] for case in cases for rank in case["prepare_us"]]
-        costs = "/".join(f"{median(row[key] for row in samples):.1f}" for key in CLOCK_FIELDS)
-        values = "/".join(f"{v:+.2f}" for v in pct)
-        lines.append(f"A{size} {values}% median {median(pct):+.2f}% short {short:+.2f}% prep_us {costs}")
-    for size in (64, 4096):
-        rows = [
-            summary[f"{group}-{size}"]["rounds"][0]["cases"][case]
-            for group, case in (("B12", "128x128"), ("B12", "384x128"), ("B3", "384x128"), ("B4", "4096x128"))
-        ]
-        ttft = " ".join(arrow(row["ttft_ms"]) for row in rows)
-        lines.append(f"B{size} TTFT {ttft} TPOT {arrow(rows[1]['tpot_ms'])} P95 {arrow(rows[1]['itl_p95_ms'])}")
-    if "serial-64" in summary:
-        row = summary["serial-64"]["rounds"][0]["cases"]["384x128"]
-        lines.append(f"Serial64 {row['tps_pct']:+.2f}% E2E {arrow(row['e2e_ms'])}")
-    return "\n".join(lines)
 
 
 def select_scatter(ranks):
@@ -188,28 +139,6 @@ def combined_brief(summary):
     return "\n".join(lines)
 
 
-def quick_group(args, job, pair, stop, probe):
-    _, size = job
-    modes = run_modes(args, "B12", size, ("quick",), pair, stop, probe)
-    if not modes:
-        return None
-    data = modes["quick"]["quick"]
-    rows = data["results"]
-    _, costs = select_scatter(data["timings"])
-    base = rows["full"]["metrics"]
-    changes = "/".join(
-        f"{100 * (row['metrics']['tps'] / base['tps'] - 1):+.2f}" for k, row in rows.items() if k != "full"
-    )
-    hit, steps = rows["reuse"]["diagnostic"]["reuse"]
-    latency = " ".join(
-        arrow(rows[k]["metrics"][key] for k in ("full", "native_reuse", "adapter_reuse"))
-        for key in ("ttft_ms", "tpot_ms")
-    )
-    probe_us = "/".join(f"{costs[k]:.1f}" for k in ("mirror", "native", "adapter"))
-    line = f"Q{size} M/R/N/NR/D/DR/F2 {changes}% TTFT TPOT {latency} hits {hit}/{steps} probe {probe_us}"
-    return dict(devices=pair, line=line)
-
-
 def run_combined(args, summary):
     schedule(args, summary, groups=[("probe", 64)], worker=combined_group)
     args.backend = summary["probe-64"]["backend"]
@@ -243,27 +172,20 @@ def analyse(root, modes=("full", "mirror")):
             print(mode, rank, *files, flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_experiment(bench, experiment, description, *, phases=("plan", "bench")):
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--model")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--phase", choices=("plan", "bench", "serial", "capture", "analyse"), default="bench")
+    parser.add_argument("--phase", choices=phases, default="bench")
     parser.add_argument("--devices", help="Optional subset of 0..15, comma-separated")
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=3)
-    parser.add_argument("--combined", action="store_true", help="Probe, run 4D-2/3, capture and analyse in one job")
-    parser.add_argument("--quick", action="store_true", help="Single-engine screening with streaming 384x128 requests")
-    parser.add_argument("--sizes", nargs="+", type=int, choices=SIZES, default=[64, 4096])
     parser.add_argument("--wait-seconds", type=int, default=600)
     parser.add_argument("--resume", action="store_true", help="Resume an interrupted bench")
     args = parser.parse_args()
-    if args.quick:
-        require(not args.combined and args.phase in ("plan", "bench"), "Use --quick separately")
-        require(len(set(args.sizes)) == len(args.sizes), "Duplicate sizes")
     if args.phase == "analyse":
         record = json.loads((args.out / "summary.json").read_text())["raw-64"]
         analyse(args.out / record["path"], record.get("modes", ("full", "mirror")))
         return
-    require(not args.combined or args.phase in ("plan", "bench"), "--combined includes capture after bench")
     args.allowed = allowed_ids(args.devices, os.environ)
     if args.phase == "plan":
         print("Currently idle candidates:", scan(args.allowed))
@@ -273,7 +195,7 @@ def main():
         "Requires Linux and a local model",
     )
     identity = dict(
-        experiment="quick" if args.quick else ("scatter-reuse" if args.combined else "mirror-1.5"),
+        experiment=experiment,
         model=str(Path(args.model).resolve()),
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
     )
@@ -289,29 +211,11 @@ def main():
         else:
             require(json.loads(manifest.read_text()) == identity, "Different experiment, model or revision")
         summary = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
-        if args.quick:
-            schedule(args, summary, groups=[("Q", size) for size in args.sizes], worker=quick_group)
-            message = "\n".join(summary[f"Q-{size}"]["line"] for size in args.sizes)
-            (args.out / "brief.txt").write_text(message + "\n")
-            print(message)
-            return
-        if args.combined:
-            run_combined(args, summary)
-            return
-        groups = GROUPS
-        if args.phase != "bench":
-            require(all(f"{s}-{b}" in summary for s, b in GROUPS), "Complete bench first")
-            args.jobs = 1
-            if args.phase == "serial":
-                args.allowed.intersection_update(summary["A-64"]["devices"])
-                require(len(args.allowed) == 2, "Original 64 pair outside allowed mask")
-                groups = [("serial", 64)]
-            else:
-                groups = [("raw", 64)]
-        schedule(args, summary, groups=groups, worker=paired_group)
-        message = brief(summary)
-        (args.out / "brief.txt").write_text(message + "\n")
-        print(message)
+        bench(args, summary)
+
+
+def main():
+    run_experiment(run_combined, "scatter-reuse", __doc__, phases=("plan", "bench", "analyse"))
 
 
 if __name__ == "__main__":

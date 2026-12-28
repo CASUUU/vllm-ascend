@@ -8,11 +8,13 @@ import torch
 
 from tools.profiling.kvpp_abc import ABLATIONS, stream
 from tools.profiling.kvpp_d1 import allowed_ids, idle_pairs, run_group, run_modes
-from tools.profiling.kvpp_mirror import clock_summary, order, select_scatter
+from tools.profiling.kvpp_long import stream_batch
+from tools.profiling.kvpp_mirror import clock_summary, select_scatter
 from tools.profiling.kvpp_trial import (
     TrialBlockMirror,
     TrialTransport,
     TrialWorker,
+    check_long_offsets,
     copy_blocks,
     planes,
     scatter_probe,
@@ -34,6 +36,10 @@ class TestKVPPStats(TestCase):
             view[0].bitwise_not_()
 
         scatter_probe(views, {"mirror": None, "native": update})
+        scratch = torch.empty(64 * 26, dtype=torch.int8)
+        check_long_offsets(scratch, (9, 17), update)
+        with self.assertRaisesRegex(RuntimeError, "large-offset"):
+            check_long_offsets(scratch, (9, 17), corrupt)
         with self.assertRaisesRegex(RuntimeError, "invalid bytes"):
             scatter_probe(views, {"bad": corrupt})
         self.assertTrue(all(not view.any() for view in views))
@@ -94,17 +100,82 @@ class TestKVPPStats(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Reused IDs"):
             step(138, slot=1)
 
+    def test_long_reuse_checks_all_rows_and_handles_mixed_prefill(self):
+        t = TrialTransport.__new__(TrialTransport)
+        t.mode, t.profile, t.tracing, t.trace = "mirror", False, False, None
+        t.capacity, t.block_size, t.widths = 36864, 128, {"layer": 1}
+        t.buffer, t.samples, t.audit = torch.empty(33024), [], []
+        t.reuse, t.long_batch, t.previous = True, True, None
+        t.hits = t.decode_steps = 0
+        tables = SimpleNamespace(
+            block_sizes=[128], num_blocks=SimpleNamespace(np=np.zeros((1, 32))), append_block_ids=Mock()
+        )
+        t.mirror = TrialBlockMirror(tables, 1032)
+        t.mirror.writes, t.schedule = [], []
+        for i in range(32):
+            start = i * 1032 + 1
+            tables.append_block_ids(i, (list(range(start, start + 1032)),), True)
+        history = np.full(32, 131073)
+        batch = SimpleNamespace(
+            num_reqs=32,
+            req_ids=list(range(32)),
+            idx_mapping_np=np.arange(32),
+            num_computed_tokens_np=history,
+            is_prefilling_np=np.zeros(32, dtype=bool),
+            query_start_loc_np=np.arange(33),
+        )
+        history[0] = 0
+        batch.is_prefilling_np[0] = True
+        t.record_batch(batch, ())
+        self.assertEqual(t.ids.numel(), 31 * 1025)
+        batch.is_prefilling_np[0] = False
+        history[0], history[-1] = 131073, 131199
+        t.record_batch(batch, ())
+        first = t.ids
+        history += 1
+        t.record_batch(batch, ())
+        self.assertIs(t.ids, first)
+        history += 1
+        t.record_batch(batch, ())
+        self.assertIsNot(t.ids, first)
+        history += 1
+        batch.idx_mapping_np[[1, 2]] = [2, 1]
+        t.record_batch(batch, ())
+        result = TrialWorker.kvpp_long_report(SimpleNamespace(_kvpp_trial=t))
+        self.assertEqual(result["active"], [32800, 32800, 32801, 32801])
+        self.assertEqual((result["hits"], result["steps"]), (1, 4))
+
+    def test_long_burst_counts_only_overlapping_decode_and_checks_history_boundary(self):
+        def event(i, token, end=False):
+            return SimpleNamespace(request_id=str(i), outputs=[SimpleNamespace(token_ids=[token])], finished=end)
+
+        engine = Mock()
+        batch = [{"prompt_token_ids": [5] * 128}] * 2
+        engine.has_unfinished_requests.side_effect = [True] * 4 + [False]
+        engine.step.side_effect = [
+            [event(0, 1)],
+            [event(0, 2), event(1, 4)],
+            [event(0, 3, True), event(1, 5)],
+            [event(1, 6, True)],
+        ]
+        with patch("tools.profiling.kvpp_long.perf_counter", side_effect=[0, 1, 2, 2.5, 4, 4]):
+            tokens, active, stats = stream_batch(engine, batch, SimpleNamespace(max_tokens=3))
+        self.assertEqual(tokens, [[1, 2, 3], [4, 5, 6]])
+        self.assertEqual(active, [3])
+        self.assertEqual((stats["qps"], stats["c32_tps"], stats["ttft_ms"][0]), (0.5, 4, 1500))
+        engine.has_unfinished_requests.side_effect = [True] * 4 + [False]
+        engine.step.side_effect = [[event(0, 1)], [event(0, 2, True)], [event(1, 1)], [event(1, 2, True)]]
+        with self.assertRaisesRegex(RuntimeError, "No simultaneous decode"):
+            stream_batch(engine, batch, SimpleNamespace(max_tokens=2))
+
     def test_mirror_first_still_compares_tokens_against_full(self):
-        self.assertEqual(order(64, 0), ("full", "mirror"))
-        self.assertEqual(order(64, 1), ("mirror", "full"))
-        self.assertEqual(order(64, 2), order(64, 0))
         rows = [dict(case=dict(trace=None, outputs=[[token]])) for token in (3, 8)]
         with (
             patch("tools.profiling.kvpp_d1.launch", side_effect=rows),
             self.assertRaisesRegex(RuntimeError, "Token mismatch: mode=mirror"),
         ):
             stop = Mock(wait=Mock(return_value=False), is_set=Mock(return_value=False))
-            run_modes(None, "clock", 64, order(64, 1), (0, 1), stop, lambda: [(0, 1)])
+            run_modes(None, "clock", 64, ("mirror", "full"), (0, 1), stop, lambda: [(0, 1)])
 
     def test_prepare_clock_measures_host_calls_without_device_table(self):
         t = TrialTransport.__new__(TrialTransport)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 4A/B/C only. Run paired offline trials, write local summaries, then exit."""
+"""Run paired offline KVPP trials in isolated engine processes."""
 
 import argparse
 import json
@@ -179,36 +179,21 @@ def capture(llm, mode, path, sampling, *, offline=False):
     return {"trace": dict(outputs=[warm, tokens], trace=None)}
 
 
-def quick_trial(llm, args, sampling, delta):
-    """One engine per capacity. Allocation advances between runs, so compare logical histories and tokens."""
-    rpc = llm.collective_rpc
-    rpc("kvpp_trial_mode", args=("mirror", False))
-    timings = rpc("kvpp_scatter_probe")
-    require(len(timings) == 2, "Missing rank timing")
-    results = {}
-    reference = None
-    for label in ("full", "mirror", "reuse", "native", "native_reuse", "adapter", "adapter_reuse", "repeat"):
-        mode = "full" if label == "repeat" else label
-        case = timed_case(llm, "B12", mode, 384, 128, sampling, delta)
-        for tokens in case["outputs"]:
-            check_tokens(
-                [reference] if reference is not None else None, [tokens], mode=label, blocks=args.blocks, profile=False
-            )
-            reference = tokens
-        trace = [(h, q, len(ids)) for h, q, ids, _ in case["trace"]]
-        if not results:
-            baseline = trace
-        require(trace == baseline, "Quick replay history or active count mismatch")
-        results[label] = dict(metrics=case["metrics"], diagnostic=case["diagnostic"])
-        (args.out / f"quick-{args.blocks}-{label}.json").write_text(json.dumps(results[label]))
-    return {"quick": dict(outputs=[], trace=None, timings=timings, results=results)}
-
-
 def child(args):
     # Import only in the isolated model process.
     from vllm import LLM, SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
+    long_batch = args.stage == "long"
+    if long_batch:
+        # Keep the long driver out of other isolated workers.
+        from tools.profiling import kvpp_long
+
+        limit = kvpp_long.INPUT + kvpp_long.OUTPUT
+        max_seqs = kvpp_long.CONCURRENCY
+    else:
+        limit = 4224 if args.stage == "B4" else 512
+        max_seqs = 16 if args.blocks == 64 else 4
     llm = LLM(
         model=args.model,
         tensor_parallel_size=2,
@@ -217,21 +202,21 @@ def child(args):
         distributed_executor_backend="mp",
         enforce_eager=True,
         async_scheduling=False,
-        max_model_len=4224 if args.stage == "B4" else 512,
-        max_num_seqs=16 if args.blocks == 64 else 4,
-        max_num_batched_tokens=128,
+        max_model_len=limit,
+        max_num_seqs=max_seqs,
+        max_num_batched_tokens=8192 if long_batch else 128,
         block_size=128,
         num_gpu_blocks_override=args.blocks,
         enable_prefix_caching=args.stage == "B3",
-        disable_log_stats=not args.stage.startswith("B"),
+        disable_log_stats=not (long_batch or args.stage.startswith("B")),
         enable_chunked_prefill=True,
         gpu_memory_utilization=0.8,
         seed=42,
         additional_config={"enable_kvpp": True},
         worker_extension_cls="tools.profiling.kvpp_trial.TrialWorker",
     )
-    if args.mode == "quick":
-        return quick_trial(llm, args, SamplingParams, RequestOutputKind.DELTA)
+    if long_batch:
+        return kvpp_long.measure(llm, args, SamplingParams, RequestOutputKind.DELTA)
     if args.mode == "probe":
         require(args.blocks == 64 and args.stage == "A", "Probe requires a 64-block scratch layout")
         llm.collective_rpc("kvpp_trial_mode", args=("mirror", False))
@@ -262,6 +247,9 @@ def check(reference, rows, label, blocks):
     for key, case in rows.items():
         expected = reference[key]
         require(expected["trace"] == case["trace"], f"Forward or physical table mismatch {label} {key}")
+        if key == "long":
+            check_tokens(expected["outputs"], case["outputs"], mode=label, blocks=blocks, profile=False)
+            continue
         for i, (left, right) in enumerate(zip(expected["outputs"], case["outputs"], strict=True)):
             check_tokens([left], [right], mode=f"{label} {key} round={i}", blocks=blocks, profile=key == "trace")
 
@@ -307,7 +295,9 @@ def launch(args, stage, blocks, label, *, env=None):
             str(result),
         ]
         with (args.out / f"{name}.log").open("w") as log:
-            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=3600, env=env)
+            completed = subprocess.run(
+                command, stdout=log, stderr=subprocess.STDOUT, timeout=14400 if stage == "long" else 3600, env=env
+            )
         require(completed.returncode == 0, f"STOP {name}, inspect local log")
         return json.loads(result.read_text())
 
@@ -340,8 +330,10 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="Skip completed groups in the same experiment directory")
-    parser.add_argument("--stage", choices=("A", "B12", "B3", "B4", "C", "clock", "raw"), help=argparse.SUPPRESS)
-    parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES, *D23_MODES, "probe", "quick"), help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--stage", choices=("A", "B12", "B3", "B4", "C", "clock", "raw", "long"), help=argparse.SUPPRESS
+    )
+    parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES, *D23_MODES, "probe"), help=argparse.SUPPRESS)
     parser.add_argument("--blocks", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()

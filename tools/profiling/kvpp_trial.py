@@ -3,6 +3,7 @@
 
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from pathlib import Path
 from time import perf_counter_ns
 from typing import Any
@@ -28,6 +29,7 @@ class TrialBlockMirror:
         self.tables = tables
         self.write = tables.append_block_ids
         self.revision = 0
+        self.writes = None
         self.rows = np.zeros((tables.num_blocks.np.shape[1], row_width), dtype=np.int64)
         tables.append_block_ids = self.append
 
@@ -44,6 +46,8 @@ class TrialBlockMirror:
         row[start:end] = 0 if getattr(self.tables, "redirect_writes_to_null_block", False) else blocks
         if overwrite or len(blocks):
             self.revision += 1
+            if self.writes is not None:
+                self.writes.append((int(req_index), start, bool(overwrite), row[start:end].tobytes()))
 
     def read(self, batch, width):
         indices = batch.idx_mapping_np[: batch.num_reqs]
@@ -155,12 +159,51 @@ def scatter_probe(views, operations):
     return targets, ids, packed
 
 
+def check_long_offsets(buffer, widths, scatter):
+    """Probe the last row and 2/4 GiB boundaries using only the existing transfer scratch."""
+    rows = buffer.numel() // sum(widths)
+    targets = [
+        part.view(rows, w)
+        for part, w in zip(buffer[: rows * sum(widths)].split([rows * w for w in widths]), widths, strict=True)
+    ]
+    indices = {1, rows - 1}
+    for width in widths:
+        for boundary in (2**31, 2**32):
+            row = (boundary + width - 1) // width
+            if row < rows:
+                indices.add(row)
+    host_ids = sorted(indices)
+    ids = torch.tensor(host_ids, dtype=torch.long, device=buffer.device)
+    expected = torch.randint(
+        -128,
+        128,
+        (len(host_ids) * sum(widths),),
+        device="cpu",
+        dtype=torch.int8,
+        generator=torch.Generator().manual_seed(17),
+    )
+    packed = expected.to(buffer.device, copy=True)
+    for target in targets:
+        target[0].zero_()
+    copy_blocks(targets, ids, packed, gather=False, scatter=scatter)
+    for target, part in zip(targets, expected.split([len(host_ids) * w for w in widths]), strict=True):
+        if target[0].cpu().any() or not torch.equal(
+            torch.stack([target[i].cpu() for i in host_ids]), part.view(len(host_ids), -1)
+        ):
+            raise RuntimeError("Scatter failed large-offset check")
+    packed.zero_()
+    copy_blocks(targets, ids, packed, gather=True)
+    if not torch.equal(packed.cpu(), expected):
+        raise RuntimeError("Gather failed large-offset check")
+
+
 class TrialTransport:
     """One reusable payload buffer, serialized by the existing single prefetch thread."""
 
     prepare_clock: list | None = None
     reuse = False
     scatter_op = None
+    long_batch = False
 
     def __init__(self, runner):
         self.original = runner.kvpp.scheduler.transport
@@ -189,8 +232,8 @@ class TrialTransport:
             )
         )
         limit = runner.vllm_config.model_config.max_model_len
-        if self.block_size != 128 or limit not in (512, 4224):
-            raise ValueError("Trial requires 128-token blocks and a 512 or 4224 token limit")
+        if self.block_size != 128 or limit not in (512, 4224, 132096):
+            raise ValueError("Unexpected trial context or block size")
         max_rows = min(self.capacity, runner.vllm_config.scheduler_config.max_num_seqs * (limit // self.block_size))
         self.buffer = next(iter(self.views.values()))[0].new_empty(max_rows * max(self.widths.values()))
         self.mirror = None
@@ -223,15 +266,50 @@ class TrialTransport:
         self.ids = self.device_ids[:n]
         self.ids.copy_(self.host_ids[:n], non_blocking=True)
 
+    def record_batch(self, batch, tables):
+        """Capture the same CPU scheduling metadata in both long-context runs."""
+        n = batch.num_reqs
+        self.schedule.append(
+            (
+                batch.num_computed_tokens_np[:n].tolist(),
+                batch.idx_mapping_np[:n].tolist(),
+                batch.query_start_loc_np[: n + 1].tolist(),
+                len(self.mirror.writes),
+                not bool(batch.is_prefilling_np[:n].any()),
+            )
+        )
+        if self.mode == "mirror":
+            self.prepare(batch, tables)
+
+    def reuse_key(self, batch, history):
+        """Require all scheduled rows to advance together with the same physical mapping."""
+        n = len(history)
+        if n == 1:
+            if batch.is_prefilling_np[0] or history[0] <= 0:
+                return None, None
+            count = int(history[0])
+            key = (
+                batch.req_ids[0],
+                int(batch.idx_mapping_np[0]),
+                self.mirror.revision,
+                (count + self.block_size - 1) // self.block_size,
+            )
+            return key, (count,)
+        if batch.is_prefilling_np[:n].any() or history.min() <= 0:
+            return None, None
+        counts = (history + self.block_size - 1) // self.block_size
+        key = (tuple(batch.req_ids[:n]), batch.idx_mapping_np[:n].tobytes(), self.mirror.revision, counts.tobytes())
+        return key, tuple(history.tolist())
+
     def prepare(self, batch, tables):
-        """Replay one C1 batch. Only the ID tensor may survive to the next decode step."""
+        """Only the ID tensor may survive to the next decode step."""
         start = perf_counter_ns()
         n = batch.num_reqs
         history = batch.num_computed_tokens_np[:n]
         if self.mode in ("cold", *LOCAL_IDS):
-            if n != 1:
+            if n != 1 and not self.long_batch:
                 raise ValueError("4D-1 is restricted to single-request TP2 replay")
-            if not self.profile and history[0] == 0:
+            if not self.profile and (not history.any() if self.long_batch else history[0] == 0):
                 self.ids = None
                 self.previous = None
                 if self.prepare_clock is not None:
@@ -245,17 +323,10 @@ class TrialTransport:
                 tables[0][:n, :width].cpu().numpy()
             return None
         clock = self.prepare_clock
-        key, count = None, 0
+        key, count = self.reuse_key(batch, history) if self.reuse else (None, None)
         hit = False
-        if self.reuse and history[0] > 0 and not batch.is_prefilling_np[0]:
-            count = int(history[0])
-            key = (
-                batch.req_ids[0],
-                int(batch.idx_mapping_np[0]),
-                self.mirror.revision,
-                (count + self.block_size - 1) // self.block_size,
-            )
-            hit = self.previous is not None and self.previous[:2] == (key, count - 1)
+        if key is not None:
+            hit = self.previous is not None and self.previous[:2] == (key, tuple(c - 1 for c in count))
             self.decode_steps += 1
             self.hits += int(hit)
         if hit and not self.profile:
@@ -278,8 +349,12 @@ class TrialTransport:
         elif self.mode in ("mirror", "fast"):
             result = history_block_ids(history, self.block_size, self.capacity, lambda w: self.mirror.read(batch, w))
             if self.profile:
-                width = int((history[0] + self.block_size - 1) // self.block_size)
-                if width and not np.array_equal(self.mirror.read(batch, width), tables[0][:n, :width].cpu().numpy()):
+                counts = (history + self.block_size - 1) // self.block_size
+                width = int(counts.max(initial=0))
+                valid = np.arange(width) < counts[:, None]
+                if width and not np.array_equal(
+                    self.mirror.read(batch, width)[valid], tables[0][:n, :width].cpu().numpy()[valid]
+                ):
                     raise RuntimeError("4D host mirror differs from gathered device history")
         elif self.tracing:
             width = int((history.max(initial=0) + self.block_size - 1) // self.block_size)
@@ -441,25 +516,31 @@ class TrialTransport:
 class TrialWorker:
     """Install only in the isolated LLM process created by the experiment driver."""
 
-    def kvpp_trial_mode(self, mode: str, profile: bool):
+    def kvpp_trial_mode(self, mode: str, profile: bool, long_batch: bool = False):
+        if long_batch and mode not in ("full", "native_reuse"):
+            raise ValueError("Expected Full or native scatter with reuse for long bursts")
         runner = self.model_runner
         runtime = runner.kvpp
         if not hasattr(self, "_kvpp_trial"):
             self._kvpp_trial = TrialTransport(runner)
         trial = self._kvpp_trial
-        trial.agree((mode, profile))
+        trial.agree((mode, profile, long_batch))
+        trial.long_batch = long_batch
         trial.previous = None
         trial.hits = trial.decode_steps = 0
         trial.reuse = mode == "reuse" or mode.endswith("_reuse")
         backend = mode.removesuffix("_reuse")
         trial.scatter_op = scatter_ops()[backend] if backend in ("native", "adapter") else None
+        if long_batch and profile and trial.scatter_op is not None:
+            for widths in {tuple(v.shape[1] for v in views) for views in trial.views.values()}:
+                check_long_offsets(trial.buffer, widths, trial.scatter_op)
         if trial.reuse or trial.scatter_op is not None:
             mode = "mirror"
         trial.mode = mode
         trial.profile = profile
         trial.audit = []
-        if mode in LOCAL_IDS:
-            trial.prepare_d1(runner, mode)
+        if mode in LOCAL_IDS or long_batch:
+            trial.prepare_d1(runner, "mirror" if long_batch else mode)
         trial.samples.clear()
         trial.trace = None
         if mode == "copy" and trial.shadow is None:
@@ -472,7 +553,47 @@ class TrialWorker:
             trial.buffer.zero_()
         runtime.scheduler.transport = trial if mode in (*ACTIVE_TRIALS, "auto", "validate", "copy") else trial.original
         runtime.batch_probe = None if mode == "full" and not profile else trial.prepare
+        if long_batch and not profile:
+            trial.mirror.writes = []
+            trial.schedule = []
+            runtime.batch_probe = trial.record_batch
         return trial.capacity, len(trial.views), sum(trial.widths.values())
+
+    def kvpp_long_report(self):
+        """Compact the timed traces on the worker, outside the timed interval."""
+        trial = self._kvpp_trial
+        schedule = sha256()
+        for write in trial.mirror.writes:
+            schedule.update(repr(write).encode())
+        ids = sha256()
+        decode, prefill = [], []
+        audit = iter(trial.audit)
+        for step in trial.schedule:
+            schedule.update(repr(step).encode())
+            history, _, _, _, is_decode = step
+            expected = sum((count + trial.block_size - 1) // trial.block_size for count in history)
+            if not expected:
+                continue
+            if trial.mode == "mirror":
+                # APC is off: every history reference must refer to a distinct non-null block.
+                _, active = next(audit, (None, None))
+                if active is None or len(active) != expected:
+                    raise RuntimeError("Unexpected shared or missing history in long trial")
+                ids.update(active.tobytes())
+            if is_decode and len(history) == 32:
+                decode.append(expected)
+            elif not is_decode:
+                prefill.append(expected)
+        if next(audit, None) is not None:
+            raise RuntimeError("Unexpected extra history sample")
+        return dict(
+            schedule=schedule.hexdigest(),
+            ids=ids.hexdigest(),
+            active=decode,
+            prefill=prefill,
+            hits=trial.hits,
+            steps=trial.decode_steps,
+        )
 
     def kvpp_trial_audit(self):
         return [(history, ids.tolist()) for history, ids in self._kvpp_trial.audit]
