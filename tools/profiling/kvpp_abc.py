@@ -18,6 +18,8 @@ from tools.profiling.run_kvpp_trial import check_tokens, prompts, report, requir
 ABLATIONS = ("full", "read", "index", "rank", "upload", "copy", "active")
 REPEATS = 5
 D1_MODES = ("cold", "local", "mirror", "fast")
+D23_MODES = ("native", "adapter", "reuse", "native_reuse", "adapter_reuse")
+MIRROR_MODES = ("mirror", *D23_MODES)
 
 
 def stream(engine, request_id, prompt, params):
@@ -74,7 +76,7 @@ def diagnostic(llm, mode, prompt, params, cached):
     traces = rpc("kvpp_trial_trace")
     require(len(traces) == 2 and traces[0] and traces[0] == traces[1], "Rank trace mismatch")
     require(traces[0][0][0] == [cached], "Unexpected initial history length")
-    stats = report(rows, "active" if mode in D1_MODES else mode, layout[0])
+    stats = report(rows, "active" if mode in (*D1_MODES, *D23_MODES) else mode, layout[0])
     return list(answer.outputs[0].token_ids), traces[0], stats
 
 
@@ -99,7 +101,7 @@ def timed_case(llm, stage, mode, length, output, sampling, delta_kind, *, clock=
             llm.generate(batch[:1], params(1), use_tqdm=False)
 
     # In 4D, guard the warmup before allowing any timed local-only ID generation.
-    guarded = mode in D1_MODES
+    guarded = mode in (*D1_MODES, *D23_MODES)
     llm.collective_rpc("kvpp_trial_mode", args=(mode, guarded))
     outputs, runs = [], []
     for i in range(REPEATS + 1):
@@ -121,22 +123,30 @@ def timed_case(llm, stage, mode, length, output, sampling, delta_kind, *, clock=
         outputs.append(tokens)
         if i:
             runs.append(metrics)
-    if mode in ("local", "mirror", "fast"):
+    if mode in ("local", "fast", *MIRROR_MODES):
         check_audit(llm.collective_rpc)
+    reuse = None
+    if mode.endswith("reuse"):
+        peers = llm.collective_rpc("kvpp_trial_hits")
+        require(len(peers) == 2 and peers[0] == peers[1], "Rank reuse counts disagree")
+        hits, steps = reuse = peers[0]
+        require(steps > 0 and 0 <= hits <= steps, "Invalid decode reuse counts")
     seed()
     final, trace, diag = diagnostic(llm, mode, prompt, params(output), 256 if shared else 0)
+    if reuse is not None:
+        diag["reuse"] = reuse
     require(len(final) == output, "Incomplete diagnostic output")
     outputs.append(final)
     if clock:
         # Both modes consume the same extra request to preserve allocation order.
         rpc = llm.collective_rpc
         rpc("kvpp_trial_mode", args=(mode, False))
-        if mode == "mirror":
+        if mode in MIRROR_MODES:
             rpc("kvpp_trial_prepare_clock", args=(True,))
         answer = llm.generate([prompt], params(output), use_tqdm=False)[0]
         require(len(answer.outputs[0].token_ids) == output, "Incomplete clock replay")
         outputs.append(list(answer.outputs[0].token_ids))
-        if mode == "mirror":
+        if mode in MIRROR_MODES:
             rows = rpc("kvpp_trial_prepare_clock", args=(False,))
             check_audit(rpc)
             require(len(rows) == 2 and all(len(rank) == len(trace) for rank in rows), "Incomplete prepare samples")
@@ -147,7 +157,7 @@ def timed_case(llm, stage, mode, length, output, sampling, delta_kind, *, clock=
 def capture(llm, mode, path, sampling, *, offline=False):
     path.mkdir(parents=True, exist_ok=True)
     rpc = llm.collective_rpc
-    rpc("kvpp_trial_mode", args=(mode, mode == "mirror"))
+    rpc("kvpp_trial_mode", args=(mode, mode in MIRROR_MODES))
     prompt = prompts(1, 384)
 
     def run():
@@ -157,16 +167,41 @@ def capture(llm, mode, path, sampling, *, offline=False):
         return tokens
 
     warm = run()
-    if mode == "mirror":
+    if mode in MIRROR_MODES:
         rpc("kvpp_trial_mode", args=(mode, False))
     rpc("kvpp_trial_profiler", args=(str(path.resolve()), offline))
     try:
         tokens = run()
     finally:
         rpc("kvpp_trial_profiler", args=(None,))
-    if mode == "mirror":
+    if mode in MIRROR_MODES:
         check_audit(rpc)
     return {"trace": dict(outputs=[warm, tokens], trace=None)}
+
+
+def quick_trial(llm, args, sampling, delta):
+    """One engine per capacity. Allocation advances between runs, so compare logical histories and tokens."""
+    rpc = llm.collective_rpc
+    rpc("kvpp_trial_mode", args=("mirror", False))
+    timings = rpc("kvpp_scatter_probe")
+    require(len(timings) == 2, "Missing rank timing")
+    results = {}
+    reference = None
+    for label in ("full", "mirror", "reuse", "native", "native_reuse", "adapter", "adapter_reuse", "repeat"):
+        mode = "full" if label == "repeat" else label
+        case = timed_case(llm, "B12", mode, 384, 128, sampling, delta)
+        for tokens in case["outputs"]:
+            check_tokens(
+                [reference] if reference is not None else None, [tokens], mode=label, blocks=args.blocks, profile=False
+            )
+            reference = tokens
+        trace = [(h, q, len(ids)) for h, q, ids, _ in case["trace"]]
+        if not results:
+            baseline = trace
+        require(trace == baseline, "Quick replay history or active count mismatch")
+        results[label] = dict(metrics=case["metrics"], diagnostic=case["diagnostic"])
+        (args.out / f"quick-{args.blocks}-{label}.json").write_text(json.dumps(results[label]))
+    return {"quick": dict(outputs=[], trace=None, timings=timings, results=results)}
 
 
 def child(args):
@@ -195,6 +230,12 @@ def child(args):
         additional_config={"enable_kvpp": True},
         worker_extension_cls="tools.profiling.kvpp_trial.TrialWorker",
     )
+    if args.mode == "quick":
+        return quick_trial(llm, args, SamplingParams, RequestOutputKind.DELTA)
+    if args.mode == "probe":
+        require(args.blocks == 64 and args.stage == "A", "Probe requires a 64-block scratch layout")
+        llm.collective_rpc("kvpp_trial_mode", args=("mirror", False))
+        return {"probe": dict(outputs=[], trace=None, timings=llm.collective_rpc("kvpp_scatter_probe"))}
     if args.stage in ("C", "raw"):
         return capture(
             llm, args.mode, args.out / f"trace-{args.blocks}-{args.mode}", SamplingParams, offline=args.stage == "raw"
@@ -300,7 +341,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="Skip completed groups in the same experiment directory")
     parser.add_argument("--stage", choices=("A", "B12", "B3", "B4", "C", "clock", "raw"), help=argparse.SUPPRESS)
-    parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES), help=argparse.SUPPRESS)
+    parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES, *D23_MODES, "probe", "quick"), help=argparse.SUPPRESS)
     parser.add_argument("--blocks", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()

@@ -8,13 +8,14 @@ import torch
 
 from tools.profiling.kvpp_abc import ABLATIONS, stream
 from tools.profiling.kvpp_d1 import allowed_ids, idle_pairs, run_group, run_modes
-from tools.profiling.kvpp_mirror import clock_summary, order
+from tools.profiling.kvpp_mirror import clock_summary, order, select_scatter
 from tools.profiling.kvpp_trial import (
     TrialBlockMirror,
     TrialTransport,
     TrialWorker,
     copy_blocks,
     planes,
+    scatter_probe,
     validation_target,
 )
 from tools.profiling.run_kvpp_trial import check_pair, check_tokens, compare_runs, report
@@ -22,6 +23,77 @@ from vllm_ascend.worker.v2.kvpp_stats import count_history_blocks, history_block
 
 
 class TestKVPPStats(TestCase):
+    def test_scatter_probe_checks_untouched_bytes_and_both_ranks(self):
+        views = [torch.zeros((64, w), dtype=torch.int8) for w in (9, 17)]
+
+        def update(view, ids, rows):
+            view.index_copy_(0, ids[:, 0], rows)
+
+        def corrupt(view, ids, rows):
+            update(view, ids, rows)
+            view[0].bitwise_not_()
+
+        scatter_probe(views, {"mirror": None, "native": update})
+        with self.assertRaisesRegex(RuntimeError, "invalid bytes"):
+            scatter_probe(views, {"bad": corrupt})
+        self.assertTrue(all(not view.any() for view in views))
+        ranks = [dict(mirror=80, native=5, adapter=6), dict(mirror=81, native=10, adapter=6)]
+        self.assertEqual(select_scatter(ranks)[0], "adapter")
+        ranks[0]["native"] = float("nan")
+        with self.assertRaisesRegex(RuntimeError, "Invalid scatter"):
+            select_scatter(ranks)
+
+    def test_decode_reuse_requires_contiguous_history_and_unchanged_slot(self):
+        t = TrialTransport.__new__(TrialTransport)
+        t.capacity, t.block_size, t.widths = 8, 128, {"layer": 2}
+        t.buffer, t.samples, t.tracing, t.agree = torch.empty(8), [], False, Mock()
+        t.views = {"layer": [t.buffer]}
+        tables = SimpleNamespace(
+            block_sizes=[128], num_blocks=SimpleNamespace(np=np.zeros((1, 2))), append_block_ids=Mock()
+        )
+        t.mirror = TrialBlockMirror(tables, 2)
+        for slot in (0, 1):
+            tables.append_block_ids(slot, ([5, 2],), True)
+        runner = SimpleNamespace(kvpp=SimpleNamespace(scheduler=SimpleNamespace()))
+        worker = SimpleNamespace(_kvpp_trial=t, model_runner=runner)
+        with patch("tools.profiling.kvpp_trial.scatter_ops", return_value={"native": Mock()}):
+            TrialWorker.kvpp_trial_mode(worker, "native_reuse", False)
+        self.assertIsNotNone(t.scatter_op)
+        TrialWorker.kvpp_trial_prepare_clock(worker, True)
+
+        def step(n, req="a", slot=0, prefill=False):
+            batch = SimpleNamespace(
+                num_reqs=1,
+                req_ids=[req],
+                idx_mapping_np=np.array([slot]),
+                num_computed_tokens_np=np.array([n]),
+                is_prefilling_np=np.array([prefill]),
+            )
+            t.prepare(batch, (torch.tensor([[7, 2]]),))
+            return t.ids
+
+        first = step(127)
+        with patch.object(t.mirror, "read", side_effect=AssertionError):
+            self.assertIs(first, step(128))
+        self.assertEqual(t.prepare_clock[-1][2:5], (0, 0, 0))
+        self.assertEqual(step(129).tolist(), [2, 5])
+        step(130, req="b")
+        step(131, req="b", slot=1)
+        tables.append_block_ids(1, ([7, 2],), True)
+        self.assertEqual(step(132, req="b", slot=1).tolist(), [2, 7])
+        step(134, req="b", slot=1)
+        step(135, req="b", slot=1, prefill=True)
+        step(136, req="b", slot=1)
+        self.assertEqual(TrialWorker.kvpp_trial_hits(worker), (1, 8))
+        self.assertIsNone(step(0, prefill=True))
+        self.assertIsNone(t.previous)
+        TrialWorker.kvpp_trial_prepare_clock(worker, False)
+        TrialWorker.kvpp_trial_mode(worker, "reuse", True)
+        self.assertIsNone(t.scatter_op)
+        step(137, slot=1)[0] = 3
+        with self.assertRaisesRegex(RuntimeError, "Reused IDs"):
+            step(138, slot=1)
+
     def test_mirror_first_still_compares_tokens_against_full(self):
         self.assertEqual(order(64, 0), ("full", "mirror"))
         self.assertEqual(order(64, 1), ("mirror", "full"))

@@ -27,6 +27,7 @@ class TrialBlockMirror:
             raise ValueError("4D requires one manager block per kernel block")
         self.tables = tables
         self.write = tables.append_block_ids
+        self.revision = 0
         self.rows = np.zeros((tables.num_blocks.np.shape[1], row_width), dtype=np.int64)
         tables.append_block_ids = self.append
 
@@ -41,6 +42,8 @@ class TrialBlockMirror:
         if overwrite:
             row.fill(0)
         row[start:end] = 0 if getattr(self.tables, "redirect_writes_to_null_block", False) else blocks
+        if overwrite or len(blocks):
+            self.revision += 1
 
     def read(self, batch, width):
         indices = batch.idx_mapping_np[: batch.num_reqs]
@@ -90,7 +93,7 @@ def planes(raw, bundle, specs, context, capacity):
     return result
 
 
-def copy_blocks(views, ids, packed, *, gather):
+def copy_blocks(views, ids, packed, *, gather, scatter=None):
     """Concatenate the selected rows of each plane or restore them at the same physical IDs."""
     offset = 0
     for view in views:
@@ -98,6 +101,8 @@ def copy_blocks(views, ids, packed, *, gather):
         rows = packed[offset : offset + size].view(ids.numel(), view.shape[1])
         if gather:
             torch.index_select(view, 0, ids, out=rows)
+        elif scatter is not None:
+            scatter(view, ids.view(-1, 1), rows)
         else:
             view.index_copy_(0, ids, rows)
         offset += size
@@ -110,10 +115,52 @@ def validation_target(views, receiver):
     return [view.bitwise_not() if receiver else view.clone() for view in views]
 
 
+def scatter_ops():
+    # Load Ascend dispatchers only inside initialized NPU trial workers.
+    import torch_npu
+
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    return {"native": torch_npu.npu_scatter_nd_update_, "adapter": DeviceOperator.scatter_cache}
+
+
+def scatter_probe(views, operations):
+    """Verify real component sizes on independent guarded buffers. Return a four-ID benchmark case."""
+    widths = [view.shape[1] for view in views]
+    device = views[0].device
+    capacity = 64
+    rng = torch.Generator().manual_seed(42)
+
+    def random_bytes(size):
+        return torch.randint(-128, 128, (size,), dtype=torch.int8, device="cpu", generator=rng)
+
+    raw = random_bytes(capacity * sum(widths) + 512)
+    dst = raw.to(device, copy=True)
+    parts = dst[256:-256].split([capacity * w for w in widths])
+    targets = [v.view(capacity, w) for w, v in zip(widths, parts, strict=True)]
+    for indices in ([1], [capacity - 1, 2, 7], list(range(1, 33)), [1, 3, 6, capacity - 1]):
+        host_ids = torch.tensor(indices, dtype=torch.long, device="cpu")
+        host_src = random_bytes(len(indices) * sum(widths))
+        ids, packed = host_ids.to(device), host_src.to(device)
+        expected = raw.clone()
+        offset = 256
+        for w, rows in zip(widths, host_src.split([len(indices) * w for w in widths]), strict=True):
+            expected[offset : offset + capacity * w].view(capacity, w)[host_ids] = rows.view(len(indices), w)
+            offset += capacity * w
+        for name, op in operations.items():
+            dst.copy_(raw)
+            copy_blocks(targets, ids, packed, gather=False, scatter=op)
+            if not torch.equal(dst.cpu(), expected):
+                raise RuntimeError(f"{name} scatter changed invalid bytes or missed active rows")
+    return targets, ids, packed
+
+
 class TrialTransport:
     """One reusable payload buffer, serialized by the existing single prefetch thread."""
 
     prepare_clock: list | None = None
+    reuse = False
+    scatter_op = None
 
     def __init__(self, runner):
         self.original = runner.kvpp.scheduler.transport
@@ -177,6 +224,7 @@ class TrialTransport:
         self.ids.copy_(self.host_ids[:n], non_blocking=True)
 
     def prepare(self, batch, tables):
+        """Replay one C1 batch. Only the ID tensor may survive to the next decode step."""
         start = perf_counter_ns()
         n = batch.num_reqs
         history = batch.num_computed_tokens_np[:n]
@@ -185,6 +233,7 @@ class TrialTransport:
                 raise ValueError("4D-1 is restricted to single-request TP2 replay")
             if not self.profile and history[0] == 0:
                 self.ids = None
+                self.previous = None
                 if self.prepare_clock is not None:
                     elapsed = perf_counter_ns() - start
                     self.prepare_clock.append(("cold", elapsed, 0, 0, 0, elapsed))
@@ -196,7 +245,23 @@ class TrialTransport:
                 tables[0][:n, :width].cpu().numpy()
             return None
         clock = self.prepare_clock
-        if clock is not None:
+        key, count = None, 0
+        hit = False
+        if self.reuse and history[0] > 0 and not batch.is_prefilling_np[0]:
+            count = int(history[0])
+            key = (
+                batch.req_ids[0],
+                int(batch.idx_mapping_np[0]),
+                self.mirror.revision,
+                (count + self.block_size - 1) // self.block_size,
+            )
+            hit = self.previous is not None and self.previous[:2] == (key, count - 1)
+            self.decode_steps += 1
+            self.hits += int(hit)
+        if hit and not self.profile:
+            # Reuse only indices. Every layer still gathers and transfers fresh KV bytes.
+            result = self.previous[2]
+        elif clock is not None:
             # Extra C1 mirror replay only. Include filtering and tolist in the
             # ID-building cost, excluding the separately timed table lookup.
             before_ids = perf_counter_ns()
@@ -227,7 +292,7 @@ class TrialTransport:
                 history, self.block_size, self.capacity, lambda width: tables[0][:n, :width].cpu().numpy()
             )
         local = self.mode in LOCAL_IDS and not self.profile
-        ids = None if result is None else (result[0] if local and self.mode == "fast" else result[0].tolist())
+        ids = None if result is None else (result[0] if local and (hit or self.mode == "fast") else result[0].tolist())
         # M2 never changes the collective and intentionally omits the host check.
         if self.tracing and not local:
             with torch.profiler.record_function("KVPP::RankCheck"):
@@ -236,7 +301,7 @@ class TrialTransport:
             self.agree((self.mode, ids))
         if result is None or ids is None:
             raise ValueError("Invalid history table")
-        if clock is not None:
+        if clock is not None and not hit:
             after_ids = perf_counter_ns()
         if self.trace is not None:
             history = batch.num_computed_tokens_np[:n]
@@ -259,8 +324,14 @@ class TrialTransport:
         selected = len(ids) > 0 and (
             self.mode in (*ACTIVE_TRIALS, "validate") or (self.mode == "auto" and len(ids) / self.capacity < 0.30)
         )
-        self.ids = None
-        if selected or (len(ids) and self.mode in ("upload", "copy")):
+        if hit:
+            self.ids = self.previous[3]
+            if self.profile and not np.array_equal(self.ids.cpu().numpy(), result[0]):
+                raise RuntimeError("Reused IDs disagree with fresh history")
+            if clock is not None:
+                elapsed = perf_counter_ns() - start
+                clock.append(("decode", elapsed, 0, 0, 0, elapsed))
+        elif selected or (len(ids) and self.mode in ("upload", "copy")):
             if len(ids) * max(self.widths.values()) > self.buffer.numel():
                 raise ValueError("Exceeded trial scratch capacity")
             if clock is not None:
@@ -285,6 +356,9 @@ class TrialTransport:
                         done - start,
                     )
                 )
+        else:
+            self.ids = None
+        self.previous = (key, count, result, self.ids) if key is not None else None
         self.sample = TrialStats(
             len(ids),
             self.capacity,
@@ -334,9 +408,9 @@ class TrialTransport:
             if self.rank != owner:
                 if self.tracing:
                     with torch.profiler.record_function("KVPP::Scatter"):
-                        copy_blocks(target, ids, packed, gather=False)
+                        copy_blocks(target, ids, packed, gather=False, scatter=self.scatter_op)
                 else:
-                    copy_blocks(target, ids, packed, gather=False)
+                    copy_blocks(target, ids, packed, gather=False, scatter=self.scatter_op)
             done = marks[3] if measure else torch.npu.Event()
             done.record(transfer_stream)
         done.synchronize()
@@ -374,6 +448,13 @@ class TrialWorker:
             self._kvpp_trial = TrialTransport(runner)
         trial = self._kvpp_trial
         trial.agree((mode, profile))
+        trial.previous = None
+        trial.hits = trial.decode_steps = 0
+        trial.reuse = mode == "reuse" or mode.endswith("_reuse")
+        backend = mode.removesuffix("_reuse")
+        trial.scatter_op = scatter_ops()[backend] if backend in ("native", "adapter") else None
+        if trial.reuse or trial.scatter_op is not None:
+            mode = "mirror"
         trial.mode = mode
         trial.profile = profile
         trial.audit = []
@@ -395,6 +476,30 @@ class TrialWorker:
 
     def kvpp_trial_audit(self):
         return [(history, ids.tolist()) for history, ids in self._kvpp_trial.audit]
+
+    def kvpp_trial_hits(self):
+        return self._kvpp_trial.hits, self._kvpp_trial.decode_steps
+
+    def kvpp_scatter_probe(self):
+        """Rank-local scratch checks and stream timings; no writes to model KV storage."""
+        ops = {"mirror": None, **scatter_ops()}
+        bundles = {}
+        for views in self._kvpp_trial.views.values():
+            bundles.setdefault(tuple(view.shape[1] for view in views), views)
+        timings = {name: [] for name in ops}
+        for views in bundles.values():
+            targets, ids, packed = scatter_probe(views, ops)
+            for name, op in ops.items():
+                for i in range(10):
+                    start, done = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+                    start.record(torch.npu.current_stream())
+                    for _ in range(10):
+                        copy_blocks(targets, ids, packed, gather=False, scatter=op)
+                    done.record(torch.npu.current_stream())
+                    done.synchronize()
+                    if i:
+                        timings[name].append(start.elapsed_time(done) * 1000 / 10)
+        return {name: float(np.median(values)) for name, values in timings.items()}
 
     def kvpp_trial_prepare_clock(self, enabled):
         trial = self._kvpp_trial
