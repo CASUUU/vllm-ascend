@@ -1,0 +1,25 @@
+{
+  "prefill_ssh": "a3-prefill",
+  "prefill_ip": "192.0.2.10",
+  "decode_ip": "192.0.2.11",
+  "prefill_env": "/opt/serving/prefill-env.sh",
+  "model": "/models/GLM-5.3-0day-W8A8C8-A3",
+  "prefill_model": "/models/GLM-5.3-0day-W8A8C8-A3",
+  "prefill_port": 8001,
+  "decode_port": 8002,
+  "proxy_port": 8000,
+  "decode_mode": "plain",
+  "normal_gib": 64,
+  "pressure_gib": 16,
+  "startup_s": 2700,
+  "request_s": 1800,
+  "common_extra": [
+    "--trust-remote-code",
+    "--gpu-memory-utilization",
+    "0.92"
+  ],
+  "prefill_extra": [],
+  "decode_extra": [],
+  "prefill_additional": {},
+  "decode_additional": {}
+}
