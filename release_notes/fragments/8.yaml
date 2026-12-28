@@ -1,0 +1,7 @@
+pr: 8
+entries:
+  - category: bugfix
+    text: >-
+      With HiSparse and the recompute scheduler, Decode now delays incoming KV
+      transfers that would leave active requests without enough host memory
+      for their next decode step.
