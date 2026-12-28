@@ -32,12 +32,14 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
     EngineCoreOutputs,
     FinishReason,
 )
+from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
@@ -108,6 +110,61 @@ class RecomputeScheduler(Scheduler):
     def _can_admit_waiting_request(self, request: Request) -> bool:
         """Hook for DyntraLB to filter waiting-request admission."""
         return True
+
+    def _can_import_hisparse_kv(
+        self,
+        request: Request,
+        hits: KVCacheBlocks,
+        local_tokens: int,
+        computed_tokens: int,
+        scheduled: dict[str, int],
+    ) -> bool:
+        """Protect one decode step when an async import would pin Host pages."""
+        # HiSparse keeps parked loads in the in-flight set. A just-promoted
+        # load can also be running until the end-of-step bookkeeping.
+        active = {req.request_id: req for req in self._inflight_prefills}
+        active.update((req.request_id, req) for req in self.running)
+        if not active:
+            return True
+
+        coordinator = get_hisparse_coordinator(self.kv_cache_manager)
+        host = coordinator.host_manager
+        assert host is not None and coordinator.host_group_id is not None
+        size = host.block_size
+        # Core reserves the unallocated part of some imports. Charge only
+        # uncovered growth, including ordinary decode (Core's width is zero).
+        reservations = coordinator._import_reservations
+        available = host.block_pool.get_num_free_blocks() - coordinator.reserved_import_pages
+        width = max(1, self._decode_step_tokens)
+        for rid, req in active.items():
+            # Running allocations already include this step, but the computed
+            # counter advances only after schedule() returns.
+            end = max(req.num_prompt_tokens, req.num_computed_tokens + scheduled.get(rid, 0))
+            if req in self._inflight_prefills:
+                end = max(end, req.num_tokens)
+            target = min(self.max_model_len, end + width)
+            if not self._decode_step_tokens:
+                # The last sampled token never needs its own KV slot.
+                target = min(target, req.num_prompt_tokens + req.max_tokens - 1)
+            held = len(host.req_to_blocks.get(rid, ()))
+            available -= max(0, (target + size - 1) // size - held - reservations.get(rid, 0))
+
+        # Match the retained prefix used by allocate_slots. Ask the base
+        # estimator for the actual page count (including evictable hits and
+        # partial-hit CoW). The Host override sizes an import as a side effect
+        # and returns a device-pool sentinel instead of a page count.
+        prefix = hits.blocks[coordinator.host_group_id][: (computed_tokens + size - 1) // size]
+        extra = self._decode_step_tokens or int(request.num_output_tokens + 1 < request.max_tokens)
+        required = FullAttentionManager.get_num_blocks_to_allocate(
+            host,
+            request.request_id,
+            min(self.max_model_len, request.num_tokens + extra),
+            prefix,
+            computed_tokens,
+            local_tokens,
+            request.num_tokens,
+        )
+        return required <= available
 
     def _preempt_or_recompute(
         self,
@@ -950,7 +1007,21 @@ class RecomputeScheduler(Scheduler):
                 if not vllm_version_is("0.35.0"):
                     allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
                     allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
-                new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
+                if (
+                    load_kv_async
+                    and "num_decode_step_tokens" in allocate_kwargs
+                    and self.kv_cache_config.hisparse_host_num_blocks is not None
+                    and not self._can_import_hisparse_kv(
+                        request,
+                        new_computed_blocks,
+                        num_new_local_computed_tokens,
+                        num_computed_tokens,
+                        num_scheduled_tokens,
+                    )
+                ):
+                    new_blocks = None
+                else:
+                    new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:
                     stopped_on_kv = True
