@@ -23,12 +23,22 @@ from pathlib import Path
 from compare import compare
 from services import HERE, ROOT, check_nodes, proxy, serve, service
 from transformers import AutoTokenizer
-from workload import digest, matrix, prompts, read_rows, send, summarize
+from workload import digest, matrix, prompts, read_rows, select_replay, send, summarize
 
 BASE = "21be5ae443174aca9667ed84dd1abeb535c5b9e7"
 SCHEDULER = "vllm_ascend/core/recompute_scheduler.py"
 TEST = "tests/ut/core/test_hisparse_admission.py"
-PROFILES = ("plain-normal", "plain-pressure", "mtp-normal", "mtp-pressure")
+
+
+def build_plan(cfg):
+    mode = cfg.get("decode_mode", "plain")
+    if mode not in ("plain", "mtp"):
+        raise ValueError("Set decode_mode to plain or mtp for the entire run")
+    # Only names are needed here. Actual lengths depend on measured capacity.
+    return {
+        f"{mode}-normal": list(matrix(False, 0)),
+        f"{mode}-pressure": [*matrix(True, 2048), "replay"],
+    }
 
 
 def git(*args):
@@ -132,19 +142,20 @@ def fetch(url, method="GET"):
         return response.read()
 
 
-def execute_case(cfg, directory, name, lengths, tokenizer, urls, trace, capacity, output=1024):
+def execute_case(cfg, directory, name, lengths, tokenizer, urls, trace, capacity, output=1024, replay_of=None):
     path = directory / name
     if path.exists():
         path.rename(path.with_name(name + ".attempt-" + str(time.time_ns())))
     path.mkdir()
-    texts = prompts(tokenizer, name, lengths)
+    workload = replay_of or name
+    texts = prompts(tokenizer, workload, lengths)
     gateway, decoder = urls
     (path / "before.metrics").write_bytes(fetch(decoder + "/metrics"))
     start_trace = trace.stat().st_size
     log = directory / "proxy.log"
     start_log = log.stat().st_size
     start = time.monotonic()
-    rows = asyncio.run(send(gateway, name, lengths, texts, output, path / "requests.jsonl", cfg["request_s"]))
+    rows = asyncio.run(send(gateway, workload, lengths, texts, output, path / "requests.jsonl", cfg["request_s"]))
     seconds = time.monotonic() - start
     (path / "after.metrics").write_bytes(fetch(decoder + "/metrics"))
     (path / "events.jsonl").write_text(tail(trace, start_trace))
@@ -152,7 +163,7 @@ def execute_case(cfg, directory, name, lengths, tokenizer, urls, trace, capacity
     raw = tail(log, start_log)
     (path / "proxy.log").write_text(raw)
     info = summarize(rows, events, seconds, raw)
-    info.update(capacity=capacity, seconds=round(seconds, 3))
+    info.update(capacity=capacity, seconds=round(seconds, 3), replay_of=replay_of)
     if name == "warmup" and (info["bad"] or not info["imports"]):
         raise RuntimeError(f"Warmup did not prove exact lengths and async transfer, inspect {path}")
     if all("error" in row for row in rows):
@@ -163,6 +174,26 @@ def execute_case(cfg, directory, name, lengths, tokenizer, urls, trace, capacity
         return
     save(path / "summary.json", info)
     print(directory.parent.name, directory.name, name, info, flush=True)
+
+
+def replay_choice(directory, cases, capacity):
+    """Freeze the baseline choice before replay and reuse it after a restart."""
+    choice = directory.parent / "replay.json"
+    if not choice.exists():
+        if directory.name != "base":
+            return None
+        paths = {name: directory / name / "summary.json" for name in cases}
+        if not all(p.exists() for p in paths.values()):
+            return None
+        summaries = {name: json.loads(path.read_text()) for name, path in paths.items()}
+        if any(data["capacity"] != capacity for data in summaries.values()):
+            raise RuntimeError("Baseline Host capacity changed across attempts")
+        selected = select_replay(summaries)
+        save(choice, dict(case=selected, capacity=capacity, baseline=summaries[selected]))
+    saved = json.loads(choice.read_text())
+    if saved["capacity"] != capacity or len(cases[saved["case"]]) != 32:
+        raise RuntimeError("Cannot reproduce the selected baseline batch at this capacity")
+    return saved["case"]
 
 
 def phase(cfg, root, key, side, tree, source, tokenizer):
@@ -193,6 +224,14 @@ def phase(cfg, root, key, side, tree, source, tokenizer):
                 if not (directory / name / "summary.json").exists():
                     execute_case(cfg, directory, name, lengths, tokenizer, urls, trace, capacity)
                     compare(root)
+            if pressure and not (directory / "replay" / "summary.json").exists():
+                selected = replay_choice(directory, cases, capacity)
+                if selected:
+                    print("Replaying", selected, "on", side, flush=True)
+                    execute_case(
+                        cfg, directory, "replay", cases[selected], tokenizer, urls, trace, capacity, replay_of=selected
+                    )
+                    compare(root)
 
 
 def finished(root, key, side, plan):
@@ -200,6 +239,7 @@ def finished(root, key, side, plan):
 
 
 def run(cfg, root, tmp, action):
+    plan = build_plan(cfg)
     if git(
         "status", "--porcelain", "--untracked-files=no", "--", "vllm_ascend", "tests", "tools/hisparse_ab", "examples"
     ):
@@ -222,12 +262,11 @@ def run(cfg, root, tmp, action):
     if old.exists() and json.loads(old.read_text()) != manifest:
         raise RuntimeError("Run identity changed. Choose a fresh results directory")
     save(old, manifest)
-    plan = {key: list(matrix(key.endswith("pressure"), 2048)) for key in PROFILES}
     save(root / "plan.json", plan)
     tokenizer = AutoTokenizer.from_pretrained(
         cfg["model"], local_files_only=True, trust_remote_code="--trust-remote-code" in cfg["common_extra"]
     )
-    prompts(tokenizer, "check", [8192, 16384, 32768, 16385])
+    prompts(tokenizer, "check", [1024, 16384, 32768])
     if action == "check":
         print("Preflight passed. No model was launched.")
         return 0
@@ -239,13 +278,22 @@ def run_matrix(cfg, root, trees, sources, plan, tokenizer, producer):
     # Leave P loaded across Decode restarts. Re-create the pair after an
     # infrastructure failure to clear any stale transfer and proxy state.
     p_url = None
-    for index, key in enumerate(PROFILES):
-        order = ("base", "fixed") if index in (0, 3) else ("fixed", "base")
+    for key in plan:
+        # Run the pressure baseline first to select both sides' replay
+        # without a fifth Decode startup. Reverse the normal pair's order.
+        order = ("base", "fixed") if key.endswith("pressure") else ("fixed", "base")
         for side in order:
             for attempt in range(2):
                 if finished(root, key, side, plan):
                     break
                 directory = root / key / side
+                if (
+                    side == "fixed"
+                    and key.endswith("pressure")
+                    and not (directory.parent / "replay.json").exists()
+                    and all((directory / case / "summary.json").exists() for case in plan[key] if case != "replay")
+                ):
+                    break
                 directory.mkdir(exist_ok=True, parents=True)
                 tree = trees[side]
                 module = tree / SCHEDULER

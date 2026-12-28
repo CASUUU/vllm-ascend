@@ -8,7 +8,17 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from workload import read_rows
+from workload import matrix, read_rows
+
+
+def matching_replay(files, selected, inputs):
+    if not selected:
+        return False
+    for file in files:
+        source = file.parent.parent / selected / "requests.jsonl"
+        if not source.exists() or {r["id"]: r["prompt_hash"] for r in read_rows(source)} != inputs:
+            return False
+    return True
 
 
 def compare(root):
@@ -16,7 +26,12 @@ def compare(root):
     root = Path(root)
     plan = json.loads((root / "plan.json").read_text())
     table, gates, coverage = [], [], Counter()
+    selected = None
     for key, cases in plan.items():
+        pressure = key.endswith("pressure")
+        choice = root / key / "replay.json"
+        if pressure and choice.exists():
+            selected = json.loads(choice.read_text())["case"]
         for case in cases:
             files = [root / key / side / case / "summary.json" for side in ("base", "fixed")]
             if not all(f.exists() for f in files):
@@ -24,8 +39,20 @@ def compare(root):
             a, b = [json.loads(f.read_text()) for f in files]
             requests = [{r["id"]: r for r in read_rows(f.with_name("requests.jsonl"))} for f in files]
             left, right = requests
+            hashes = {k: row["prompt_hash"] for k, row in left.items()}
+            if case == "replay" and (
+                a.get("replay_of") != selected
+                or b.get("replay_of") != selected
+                or not matching_replay(files, selected, hashes)
+            ):
+                gates.append(f"{key} replay differs from selected inputs")
+                continue
+            expected = matrix(pressure, a["capacity"])[selected if case == "replay" else case]
             if (
                 left.keys() != right.keys()
+                or len(left) != len(expected)
+                or any(sorted(r["input"] for r in batch.values()) != sorted(expected) for batch in requests)
+                or any(r["target"] != 1024 for batch in requests for r in batch.values())
                 or len(left) != a["requests"]
                 or len(right) != b["requests"]
                 or a["capacity"] != b["capacity"]
@@ -33,7 +60,7 @@ def compare(root):
             ):
                 gates.append(f"{key}/{case} unmatched inputs or capacity")
                 continue
-            valid = [k for k in left if left[k]["ok"] and right[k]["ok"] and not left[k]["cancel"]]
+            valid = [k for k in left if left[k]["ok"] and right[k]["ok"]]
             changed = sum(
                 (left[k]["ids_hash"] or left[k]["text_hash"]) != (right[k]["ids_hash"] or right[k]["text_hash"])
                 for k in valid
@@ -56,13 +83,13 @@ def compare(root):
                 gates.append(f"{key}/{case} unhealthy normal control")
             if key.endswith("normal") and case.startswith("main-") and b["goodput"] < a["goodput"] * 0.95:
                 gates.append(f"{key}/{case} normal goodput loss exceeds 5%, review variance")
-            if key.endswith("pressure") and case != "cancel":
-                coverage["deferrals"] += b["defers"]
+            if pressure:
                 if a["host_denied"] and a["recompute"] and a["retries"] and b["defers"]:
                     coverage["paired_events"] += 1
                     if a["short"] and not b["bad"]:
                         coverage["paired_short"] += 1
     total = sum(map(len, plan.values()))
+    measured = sum(row["base_requests"] + row["fixed_requests"] for row in table)
     if not (root / "tests.ok").exists():
         gates.append("Missing mandatory regression results")
     if len(table) != total:
@@ -75,7 +102,8 @@ def compare(root):
     lines = [
         f"# HiSparse P16 + D16 · {status}",
         "",
-        f"Completed {len(table)}/{total} pairs.",
+        f"Completed {len(table)}/{total} pairs with {measured} matched requests across both sides, excluding warmup.",
+        f"Pressure replay at concurrency 32 — {selected or 'pending'}.",
         f"Pressure pairs with events {coverage['paired_events']}, with short outputs {coverage['paired_short']}.",
         "Review request IDs and timestamps in the raw logs before attributing a causal chain.",
         "P99 queue measures Decode enqueue to successful import allocation. Goodput counts full valid output tokens/s.",

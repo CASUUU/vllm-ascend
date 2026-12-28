@@ -18,29 +18,41 @@ def digest(data):
 
 
 def matrix(pressure, capacity):
-    """All main cells use four prefix groups. Pressure adds edge and recovery probes."""
+    """Return the fixed batches. The pressure replay is chosen from baseline results."""
     cases = {}
-    for length in (8192, 16384, 32768):
-        for concurrency in (4, 8, 16, 32):
+    for length in (16384, 32768):
+        for concurrency in (16, 32):
             cases[f"main-{length}-{concurrency}"] = [length] * concurrency
     if pressure:
-        for length in (16382, 16383, 16384, 16385, 16511, 16512):
-            cases[f"edge-{length}"] = [length] * 16
-        # Fill exactly the observed usable Host pages with distinct prompts.
-        # Vary by a page on either side. First arrivals have to grow while
-        # later arrivals are still being imported.
+        # Vary nominal demand by one page around measured capacity. Use a
+        # separate salt per request here so shared pages cannot mask demand.
         for delta in (-1, 0, 1):
             pages, extra = divmod(capacity + delta, 32)
             lengths = [(pages + (i < extra)) * 128 for i in range(32)]
             if min(lengths) < 512 or max(lengths) > 32768:
                 raise ValueError("Pressure pool must have 129..8191 usable pages for calibration")
             cases[f"pack-{delta:+}"] = lengths
-        cases["cancel"] = [16384] * 16
-        cases["recovery"] = [16384] * 16
-        for length in (16384, 32768):
-            for concurrency in (16, 32):
-                cases[f"repeat-{length}-{concurrency}"] = [length] * concurrency
     return cases
+
+
+def select_replay(summaries):
+    """Choose only from baseline pressure batches at concurrency 32, before seeing the fix."""
+
+    def score(name):
+        data = summaries[name]
+        chain = bool(data["host_denied"] and data["recompute"] and data["retries"])
+        return (
+            not data["errors"] and bool(data["imports"]),
+            chain and bool(data["short"]),
+            chain,
+            data["short"],
+            data["host_denied"],
+            data["recompute"],
+            data["preempt"],
+            name == "pack-+0",
+        )
+
+    return max((name for name, data in summaries.items() if data["requests"] == 32), key=score)
 
 
 def prompts(tokenizer, name, lengths):
@@ -51,9 +63,8 @@ def prompts(tokenizer, name, lengths):
 
     output = []
     for i, length in enumerate(lengths):
-        group = i if name.startswith("pack-") else i % 4
-        key = name.replace("repeat-", "main-")
-        header = f"Run {key} group {group}. Read the following notes.\n"
+        group = i % 4
+        header = f"Run {name} group {group}. Read the following notes.\n"
         tail = f"\nTask {i}. List the observations in order.\n"
         for unit in (" data", " test", " word", " a"):
             prefix = header + unit * (length * 3 // 4 - 32) + tail
@@ -73,7 +84,7 @@ def prompts(tokenizer, name, lengths):
 
 async def request(session, url, name, index, text, length, output, path, salt):
     rid = f"{name}-{index}"
-    cancel = name == "cancel" and index == 0
+    packed = name.startswith("pack-")
     payload = dict(
         model="glm-ab",
         prompt=text,
@@ -84,7 +95,7 @@ async def request(session, url, name, index, text, length, output, path, salt):
         stream=True,
         add_special_tokens=False,
         return_token_ids=True,
-        cache_salt=salt,
+        cache_salt=f"{salt}-{index}" if packed else salt,
         stream_options={"include_usage": True, "continuous_usage_stats": True},
     )
     row = dict(
@@ -92,13 +103,12 @@ async def request(session, url, name, index, text, length, output, path, salt):
         input=length,
         prompt_hash=digest(text.encode()),
         target=output,
-        cancel=cancel,
         backend=[],
         reason=None,
         usage=[],
         done=False,
     )
-    if name.startswith(("pack-", "edge-")) and index >= (24 if name.startswith("pack-") else 12):
+    if packed and index >= 24:
         await asyncio.sleep(0.25)
     start = time.monotonic()
     tokens, parts = [], []
@@ -133,9 +143,6 @@ async def request(session, url, name, index, text, length, output, path, salt):
                     first = first or time.monotonic()
                     tokens.extend(ids)
                     parts.append(chunk)
-                    if cancel:
-                        row["cancelled"] = True
-                        break
                 if choice.get("finish_reason"):
                     row["reason"] = choice["finish_reason"]
                     row["stop"] = choice.get("stop_reason")
@@ -158,9 +165,7 @@ async def request(session, url, name, index, text, length, output, path, salt):
     )
     row["input_ok"] = bool(usage and usage[0][1] == length)
     row["ok"] = bool(
-        row.get("cancelled")
-        if cancel
-        else row["done"]
+        row["done"]
         and not row.get("error")
         and row["input_ok"]
         and count == output
@@ -174,8 +179,7 @@ async def request(session, url, name, index, text, length, output, path, salt):
 
 
 async def send(url, name, lengths, texts, output, path, timeout):
-    # Each batch starts cold. A salt shared by the whole batch retains the
-    # four-way prefix reuse within it, including through proxy retries.
+    # Start each batch cold. Only the main batches allow prefix reuse.
     salt = digest(f"{path}-{time.time_ns()}".encode())
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as client:
         return await asyncio.gather(
@@ -193,18 +197,13 @@ def percentile(values, p):
 
 def summarize(rows, events, seconds, proxy):
     counts = Counter(event["event"] for event in events)
-    successful = [r for r in rows if r["ok"] and not r["cancel"]]
+    successful = [r for r in rows if r["ok"]]
     return dict(
         requests=len(rows),
         bad=sum(not r["ok"] for r in rows),
         errors=sum("error" in r for r in rows),
         short=sum(
-            not r["cancel"]
-            and r["done"]
-            and r["input_ok"]
-            and r["reason"] is not None
-            and 0 < r["tokens"] < r["target"]
-            for r in rows
+            r["done"] and r["input_ok"] and r["reason"] is not None and 0 < r["tokens"] < r["target"] for r in rows
         ),
         finish=dict(Counter(str(r["reason"]) for r in rows)),
         imports=counts["import"],

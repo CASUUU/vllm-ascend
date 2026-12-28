@@ -8,6 +8,7 @@
   "prefill_port": 8001,
   "decode_port": 8002,
   "proxy_port": 8000,
+  "decode_mode": "plain",
   "normal_gib": 64,
   "pressure_gib": 16,
   "startup_s": 2700,
