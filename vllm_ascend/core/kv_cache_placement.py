@@ -39,6 +39,7 @@ class KVPPPhysicalCachePlan:
     layer_owner_ranks: dict[str, int]
     layer_bundles: dict[str, tuple[str, ...]]
     kvpp_rank: int
+    active_block_broadcast: bool = False
 
     def get_num_blocks(self, available_bytes: int) -> int:
         persistent_bytes = 0
@@ -51,6 +52,9 @@ class KVPPPhysicalCachePlan:
             if owner is not None:
                 scratch_bytes = max(scratch_bytes, size)
         bytes_per_block = persistent_bytes + KVPP_SCRATCH_BUFFER_COUNT * scratch_bytes
+        if self.active_block_broadcast and scratch_bytes:
+            # One reusable packed bundle and one int64 index per physical block.
+            bytes_per_block += scratch_bytes + 8
         return available_bytes // bytes_per_block if bytes_per_block else 0
 
 
@@ -167,6 +171,7 @@ def create_kvpp_cache_allocation_plan(
         layer_owner_ranks=map_kvpp_layers_to_owners(vllm_config, logical_spec),
         layer_bundles=build_layer_cache_bundles(logical_spec, find_draft_layers(vllm_config, logical_spec)),
         kvpp_rank=kvpp_rank,
+        active_block_broadcast=KVPPConfig.from_vllm_config(vllm_config).active_block_broadcast,
     )
 
 

@@ -61,6 +61,18 @@ class TestKVPPLayout(TestCase):
                 with self.subTest(tp=tp, rank=rank, available=available):
                     self.assertEqual(plan.get_num_blocks(available), blocks)
 
+    def test_active_workspace_costs_one_bundle_and_one_index_per_block(self):
+        config = make_kvpp_config(2)
+        config.additional_config["kvpp_active_block_broadcast"] = True
+        name = layer_name(9)
+        specs = {name: make_kvpp_specs()[name]}
+        for rank in (0, 1):
+            plan = placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), rank)
+            # Two alternating scratch buffers, one packed buffer and a persistent copy on the owner.
+            cost = (3 + int(rank == 0)) * specs[name].page_size_bytes + 8
+            self.assertEqual(plan.get_num_blocks(4 * cost - 1), 3)
+            self.assertEqual(plan.get_num_blocks(4 * cost), 4)
+
     def test_incompatible_groups_rejected_before_allocation(self):
         for invalid in (
             SlidingWindowManager.layer_config(
