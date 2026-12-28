@@ -2,6 +2,7 @@
 """Run paired offline KVPP trials in isolated engine processes."""
 
 import argparse
+import asyncio
 import json
 import subprocess
 import sys
@@ -181,19 +182,16 @@ def capture(llm, mode, path, sampling, *, offline=False):
 
 def child(args):
     # Import only in the isolated model process.
+    if args.stage in ("long", "long_trace"):
+        from tools.profiling.kvpp_service import serve
+
+        return asyncio.run(serve(args))
+
     from vllm import LLM, SamplingParams
     from vllm.sampling_params import RequestOutputKind
 
-    long_batch = args.stage == "long"
-    if long_batch:
-        # Keep the long driver out of other isolated workers.
-        from tools.profiling import kvpp_long
-
-        limit = kvpp_long.INPUT + kvpp_long.OUTPUT
-        max_seqs = kvpp_long.CONCURRENCY
-    else:
-        limit = 4224 if args.stage == "B4" else 512
-        max_seqs = 16 if args.blocks == 64 else 4
+    limit = 4224 if args.stage == "B4" else 512
+    max_seqs = 16 if args.blocks == 64 else 4
     llm = LLM(
         model=args.model,
         tensor_parallel_size=2,
@@ -204,19 +202,17 @@ def child(args):
         async_scheduling=False,
         max_model_len=limit,
         max_num_seqs=max_seqs,
-        max_num_batched_tokens=8192 if long_batch else 128,
+        max_num_batched_tokens=128,
         block_size=128,
         num_gpu_blocks_override=args.blocks,
         enable_prefix_caching=args.stage == "B3",
-        disable_log_stats=not (long_batch or args.stage.startswith("B")),
+        disable_log_stats=not args.stage.startswith("B"),
         enable_chunked_prefill=True,
         gpu_memory_utilization=0.8,
         seed=42,
         additional_config={"enable_kvpp": True},
         worker_extension_cls="tools.profiling.kvpp_trial.TrialWorker",
     )
-    if long_batch:
-        return kvpp_long.measure(llm, args, SamplingParams, RequestOutputKind.DELTA)
     if args.mode == "probe":
         require(args.blocks == 64 and args.stage == "A", "Probe requires a 64-block scratch layout")
         llm.collective_rpc("kvpp_trial_mode", args=("mirror", False))
@@ -296,7 +292,11 @@ def launch(args, stage, blocks, label, *, env=None):
         ]
         with (args.out / f"{name}.log").open("w") as log:
             completed = subprocess.run(
-                command, stdout=log, stderr=subprocess.STDOUT, timeout=14400 if stage == "long" else 3600, env=env
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=14400 if stage.startswith("long") else 3600,
+                env=env,
             )
         require(completed.returncode == 0, f"STOP {name}, inspect local log")
         return json.loads(result.read_text())
@@ -331,7 +331,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="Skip completed groups in the same experiment directory")
     parser.add_argument(
-        "--stage", choices=("A", "B12", "B3", "B4", "C", "clock", "raw", "long"), help=argparse.SUPPRESS
+        "--stage", choices=("A", "B12", "B3", "B4", "C", "clock", "raw", "long", "long_trace"), help=argparse.SUPPRESS
     )
     parser.add_argument("--mode", choices=(*ABLATIONS, *D1_MODES, *D23_MODES, "probe"), help=argparse.SUPPRESS)
     parser.add_argument("--blocks", type=int, help=argparse.SUPPRESS)

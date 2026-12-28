@@ -153,26 +153,28 @@ def run_combined(args, summary):
     analyse(args.out / record["path"], record["modes"])
 
 
-def analyse(root, modes=("full", "mirror")):
+def analyse_rank(path):
     # Standalone main process: worker daemons cannot spawn the analyser's child processes.
     from torch_npu.profiler.profiler import analyse as export
 
     def traces(path):
         return [p for p in path.rglob("trace_view.json*") if p.is_file() and p.stat().st_size]
 
+    require(path.is_dir(), f"Missing raw trace at {path}")
+    if not traces(path):
+        export(str(path.resolve()), max_process_number=1)
+    files = traces(path)
+    require(files, f"Could not export {path}. Retain raw data and rerun analyse only")
+    print(*files, flush=True)
+
+
+def analyse(root, modes=("full", "mirror")):
     for mode in modes:
         for rank in (0, 1):
-            path = root / f"trace-64-{mode}" / f"rank{rank}"
-            require(path.is_dir(), f"Missing raw trace for {mode} rank {rank}")
-
-            if not traces(path):
-                export(str(path.resolve()), max_process_number=1)
-            files = traces(path)
-            require(files, f"Could not export {mode} rank {rank}; retain raw data and rerun analyse only")
-            print(mode, rank, *files, flush=True)
+            analyse_rank(root / f"trace-64-{mode}" / f"rank{rank}")
 
 
-def run_experiment(bench, experiment, description, *, phases=("plan", "bench")):
+def run_experiment(bench, experiment, description, *, phases=("plan", "bench"), analyser=None):
     parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--model")
     parser.add_argument("--out", type=Path, required=True)
@@ -183,7 +185,10 @@ def run_experiment(bench, experiment, description, *, phases=("plan", "bench")):
     parser.add_argument("--resume", action="store_true", help="Resume an interrupted bench")
     args = parser.parse_args()
     if args.phase == "analyse":
-        record = json.loads((args.out / "summary.json").read_text())["raw-64"]
+        summary = json.loads((args.out / "summary.json").read_text())
+        if analyser is not None:
+            return analyser(args.out, summary)
+        record = summary["raw-64"]
         analyse(args.out / record["path"], record.get("modes", ("full", "mirror")))
         return
     args.allowed = allowed_ids(args.devices, os.environ)

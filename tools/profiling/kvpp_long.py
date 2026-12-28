@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare Full with native scatter and ID reuse on independent 128K + 1K requests at concurrency 32."""
+"""Run paired AISBench bursts and separate KVPP captures at 128K + 1K, concurrency 32."""
 
+import json
 import os
+import random
+import shutil
+import subprocess
 from copy import copy
 from hashlib import sha256
-from time import perf_counter
 
 import numpy as np
 
 from tools.profiling.kvpp_d1 import run_modes, schedule
-from tools.profiling.kvpp_mirror import arrow, run_experiment
-from tools.profiling.run_kvpp_trial import prompts, report, require
+from tools.profiling.kvpp_mirror import analyse_rank, arrow, run_experiment
+from tools.profiling.run_kvpp_trial import require
 
 INPUT = 128 * 1024
 OUTPUT = 1024
@@ -20,105 +23,74 @@ CAPACITIES = (36864, 40960, 49152)
 SR = "native_reuse"
 
 
-def stream_batch(engine, batch, params):
-    """Time a single simultaneous burst, including queueing. Track actual full-batch decode steps separately."""
-    tokens = [[] for _ in batch]
-    times = [[] for _ in batch]
-    finished = set()
-    intervals = []
-    active = []
-    start = perf_counter()
-    for i, prompt in enumerate(batch):
-        engine.add_request(str(i), prompt, params)
-    previous = start
-    while engine.has_unfinished_requests():
-        events = engine.step()
-        now = perf_counter()
-        decoded = 0
-        blocks = 0
-        for event in events:
-            i = int(event.request_id)
-            require(0 <= i < len(batch) and i not in finished, "Unexpected request in long burst")
-            require(getattr(event, "num_cached_tokens", None) in (0, None), "Unexpected prefix hit")
-            for out in event.outputs:
-                if not out.token_ids:
-                    continue
-                require(len(out.token_ids) == 1 and (not times[i] or times[i][-1] < now), "Coalesced output")
-                if tokens[i]:
-                    # The preceding sampled token is the current query and has no KV yet.
-                    history = len(batch[i]["prompt_token_ids"]) + len(tokens[i]) - 1
-                    blocks += (history + BLOCK_SIZE - 1) // BLOCK_SIZE
-                    decoded += 1
-                times[i].append(now)
-                tokens[i].extend(out.token_ids)
-            if event.finished:
-                finished.add(i)
-        if decoded == len(batch):
-            intervals.append(now - previous)
-            active.append(blocks)
-        previous = now
-    elapsed = perf_counter() - start
-    require(len(finished) == len(batch) and all(len(r) == params.max_tokens for r in tokens), "Incomplete long burst")
-    require(active, "No simultaneous decode step at target concurrency")
-    ttft = (np.asarray([row[0] for row in times]) - start) * 1000
-    itl = np.diff(np.asarray(times), axis=1) * 1000
-    metrics = dict(
-        duration_s=elapsed,
-        qps=len(batch) / elapsed,
-        output_tps=len(batch) * params.max_tokens / elapsed,
-        ttft_ms=np.percentile(ttft, [50, 95]).tolist(),
-        tpot_ms=np.percentile(itl.mean(axis=1), [50, 95]).tolist(),
-        itl_p95_ms=float(np.percentile(itl, 95)),
-        c32_steps=len(active),
-        c32_tps=len(batch) * len(active) / sum(intervals),
-        c32_p95_ms=float(np.percentile(intervals, 95) * 1000),
-    )
-    return tokens, active, metrics
+def digest(ids):
+    return sha256(np.asarray(ids, dtype="<i4").tobytes()).hexdigest()
 
 
-def measure(llm, args, sampling, delta_kind):
-    """Run a checked warmup, then time one burst with no per-step device readbacks or rank collectives for auditing."""
-    rpc = llm.collective_rpc
-    layout = rpc("kvpp_trial_mode", args=(args.mode, True, True))
-    require(len(layout) == 2 and layout[0] == layout[1] and layout[0][0] == args.blocks, "Long layout mismatch")
-    warmup = llm.generate(
-        prompts(CONCURRENCY, 256), sampling(temperature=0, ignore_eos=True, max_tokens=4), use_tqdm=False
-    )
-    require(len(warmup) == CONCURRENCY and all(len(x.outputs[0].token_ids) == 4 for x in warmup), "Warmup failed")
-    report(rpc("kvpp_trial_report"), "active" if args.mode == SR else "full", layout[0])
-    rpc("kvpp_trial_mode", args=(args.mode, False, True))
-    batch = prompts(CONCURRENCY, INPUT)
-    params = sampling(temperature=0, ignore_eos=True, max_tokens=OUTPUT, output_kind=delta_kind, detokenize=False)
-    tokens, active, metrics = stream_batch(llm.llm_engine, batch, params)
-    peers = rpc("kvpp_long_report")
-    require(len(peers) == 2 and peers[0] == peers[1], "Rank disagreement in long burst")
+def dataset(args):
+    """Create one shared deterministic text workload and verify the exact tokenizer round trip."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    words = ["north", "east", "west", "south", "lake", "shore", "green", "rain", "wind", "forest", "hill", "river"]
+    rng = random.Random(42)
+    keys = []
+    tmp = args.out / "requests.tmp"
+    with tmp.open("w", encoding="utf-8") as f:
+        for _ in range(CONCURRENCY):
+            text = " ".join(rng.choices(words, k=INPUT + 128))
+            ids = tokenizer.encode(text, add_special_tokens=False)[:INPUT]
+            text = tokenizer.decode(ids, clean_up_tokenization_spaces=False)
+            require(len(ids) == INPUT and tokenizer.encode(text, add_special_tokens=False) == ids, "Bad token length")
+            keys.append(digest(ids))
+            print(json.dumps(dict(question=text, answer="")), file=f)
+    require(len(set(keys)) == CONCURRENCY, "Duplicate prompt")
+    manifest = args.out / "inputs.json"
+    if manifest.exists():
+        require(json.loads(manifest.read_text()) == keys, "Input IDs changed on resume")
+    tmp.replace(args.out / "requests.jsonl")
+    manifest.write_text(json.dumps(keys))
+
+
+def worker_stats(peers, blocks, selected, capture):
+    """Check the two TP ranks in each run. Only rank zero contributes host intervals."""
+    require(len(peers) == 2, "Expected two ranks")
+    intervals, _ = (peer.pop("intervals_ns") for peer in peers)
     worker = peers[0]
-    require(worker["active"] == active, "Engine and worker disagree on full-batch history")
-    require(max(active) <= args.blocks - 1, "Unexpected block pressure")
+    require(worker == peers[1], "Rank disagreement in long burst")
+    require(worker["windows"] == ({"prefill": 8, "decode": 8} if capture else {}), "Incomplete trace windows")
+    active = worker["active"]
+    require(active and intervals and min(intervals) > 0, "No simultaneous decode interval at target concurrency")
+    low = CONCURRENCY * (INPUT // BLOCK_SIZE)
+    high = CONCURRENCY * ((INPUT + OUTPUT) // BLOCK_SIZE)
+    require(low <= min(active) <= max(active) <= high < blocks, "Unexpected full-batch history")
     require(worker["prefill"], "No chunked prefill with history")
-    metrics["prefill_pct"] = float(np.mean(worker["prefill"])) * 100 / args.blocks
-    metrics["prefill_steps"] = len(worker["prefill"])
-    if args.mode == SR:
+    metrics = dict(
+        schedule=worker["schedule"],
+        prefill_pct=float(np.mean(worker["prefill"])) * 100 / blocks,
+        prefill_steps=len(worker["prefill"]),
+        active_pct=[100 * float(x) / blocks for x in (min(active), np.mean(active), max(active))],
+        c32_steps=len(active),
+        c32_tps=CONCURRENCY * len(intervals) * 1e9 / sum(intervals),
+        c32_p95_ms=float(np.percentile(intervals, 95)) / 1e6,
+        windows=worker["windows"],
+    )
+    if selected:
         require(0 <= worker["hits"] <= worker["steps"] and worker["steps"] >= len(active), "Invalid reuse counts")
         metrics["reuse"] = [worker["hits"], worker["steps"]]
-    metrics["active_pct"] = [100 * float(x) / args.blocks for x in (min(active), np.mean(active), max(active))]
-    metrics["payload_mib"] = (np.mean(active) if args.mode == SR else args.blocks) * layout[0][2] / 2**20
-    metrics["output_digest"] = sha256(np.asarray(tokens, dtype="<i4").tobytes()).hexdigest()
-    trace = [layout[0], worker["schedule"], [list(x.outputs[0].token_ids) for x in warmup]]
-    return {"long": dict(outputs=tokens, trace=trace, metrics=metrics)}
+    return metrics
 
 
 def paired_burst(args, job, pair, stop, probe):
     stage, blocks = job
-    labels = ("full", SR) if stage == "R1" else (SR, "full")
+    labels = (SR, "full") if stage == "R2" else ("full", SR)
     run = copy(args)
     run.out = args.out / f"{stage}-{blocks}"
     run.out.mkdir(exist_ok=True)
-    rows = run_modes(run, "long", blocks, labels, pair, stop, probe)
+    rows = run_modes(run, "long_trace" if stage == "trace" else "long", blocks, labels, pair, stop, probe)
     if not rows:
         return None
     full, sr = (rows[name]["long"]["metrics"] for name in ("full", SR))
-    require(full["active_pct"] == sr["active_pct"] and full["c32_steps"] == sr["c32_steps"], "Unpaired C32 load")
     return dict(devices=pair, order=labels, full=full, sr=sr)
 
 
@@ -137,11 +109,24 @@ def brief(summary):
             tpot = arrow(m["tpot_ms"][0] for m in pair)
             tail = arrow(m["itl_p95_ms"] for m in pair)
             lines.append(
-                f"{blocks} R{i} n{sr['c32_steps']} P/D {sr['prefill_pct']:.1f}/{sr['active_pct'][1]:.1f}% "
+                f"{blocks} R{i} n{full['c32_steps']}>{sr['c32_steps']} "
+                f"P/D {sr['prefill_pct']:.1f}/{sr['active_pct'][1]:.1f}% "
                 f"QPS {qps} {rates:+.2f}% C32 {steady:+.2f}% TTFT95s {ttft} TPOT50ms {tpot} ITL95ms {tail}"
+                + ("" if full["schedule"] == sr["schedule"] else " SCHED_DIFF")
                 + ("" if same else " FULL_DRIFT")
             )
     return "\n".join(lines)
+
+
+def analyse(root, summary):
+    for blocks in CAPACITIES:
+        name = f"trace-{blocks}"
+        for mode in ("full", "sr"):
+            directory = root / name / summary[name][mode]["directory"]
+            for phase in ("prefill", "decode"):
+                for rank in (0, 1):
+                    analyse_rank(directory / phase / f"rank{rank}")
+    print("Exported all 24 rank windows", flush=True)
 
 
 def bench(args, summary):
@@ -152,11 +137,19 @@ def bench(args, summary):
     required = CONCURRENCY * ((INPUT + OUTPUT + BLOCK_SIZE - 1) // BLOCK_SIZE)
     require(min(CAPACITIES) > required, "Reserve the null block and the entire burst")
     groups = [(stage, size) for stage in ("R1", "R2") for size in CAPACITIES]
+    traces = [("trace", size) for size in CAPACITIES]
+    if any(f"{stage}-{size}" not in summary for stage, size in groups + traces):
+        require(shutil.which("ais_bench"), "Install AISBench in the benchmark environment")
+        help_text = subprocess.check_output(["ais_bench", "--help"], text=True)
+        require("--num-warmups" in help_text, "AISBench must support disabling client warmup")
+        dataset(args)
     schedule(args, summary, groups=groups, worker=paired_burst)
     result = brief(summary)
     (args.out / "brief.txt").write_text(result + "\n")
     print(result, flush=True)
+    schedule(args, summary, groups=traces, worker=paired_burst)
+    analyse(args.out, summary)
 
 
 if __name__ == "__main__":
-    run_experiment(bench, "long-c32", __doc__)
+    run_experiment(bench, "aisbench-c32", __doc__, phases=("plan", "bench", "analyse"), analyser=analyse)

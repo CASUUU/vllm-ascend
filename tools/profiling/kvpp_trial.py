@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline-only TP2 transport installed through the worker extension API."""
+"""Experimental TP2 transport installed through the worker extension API."""
 
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -268,6 +268,7 @@ class TrialTransport:
 
     def record_batch(self, batch, tables):
         """Capture the same CPU scheduling metadata in both long-context runs."""
+        self.timestamps.append(perf_counter_ns())
         n = batch.num_reqs
         self.schedule.append(
             (
@@ -556,19 +557,53 @@ class TrialWorker:
         if long_batch and not profile:
             trial.mirror.writes = []
             trial.schedule = []
+            trial.timestamps = []
+            trial.windows = {}
             runtime.batch_probe = trial.record_batch
         return trial.capacity, len(trial.views), sum(trial.widths.values())
+
+    def kvpp_long_windows(self, directory):
+        """Arm two bounded captures on the worker thread that runs each forward."""
+        trial = self._kvpp_trial
+        runtime = self.model_runner.kvpp
+        window = None
+
+        def probe(batch, tables):
+            nonlocal window
+            n = batch.num_reqs
+            prefill = batch.is_prefilling_np[:n].any()
+            if window and trial.windows[window] == 8:
+                self.kvpp_trial_profiler(None)
+                window = None
+            if not window:
+                if prefill and n >= 16 and "prefill" not in trial.windows:
+                    window = "prefill"
+                elif not prefill and n == 32 and "decode" not in trial.windows:
+                    window = "decode"
+                if window:
+                    trial.windows[window] = 0
+                    self.kvpp_trial_profiler(str(Path(directory) / window), offline=True, mark_probe=False)
+            if window:
+                if (window == "prefill" and not prefill) or (window == "decode" and (prefill or n != 32)):
+                    raise RuntimeError("Incomplete KVPP trace window")
+                trial.windows[window] += 1
+            with torch.profiler.record_function("KVPP::PrepareActiveBlocks") if window else nullcontext():
+                trial.record_batch(batch, tables)
+
+        runtime.batch_probe = probe
 
     def kvpp_long_report(self):
         """Compact the timed traces on the worker, outside the timed interval."""
         trial = self._kvpp_trial
+        if trial.tracing:
+            self.kvpp_trial_profiler(None)
         schedule = sha256()
         for write in trial.mirror.writes:
             schedule.update(repr(write).encode())
         ids = sha256()
-        decode, prefill = [], []
+        decode, prefill, intervals = [], [], []
         audit = iter(trial.audit)
-        for step in trial.schedule:
+        for i, step in enumerate(trial.schedule):
             schedule.update(repr(step).encode())
             history, _, _, _, is_decode = step
             expected = sum((count + trial.block_size - 1) // trial.block_size for count in history)
@@ -582,6 +617,9 @@ class TrialWorker:
                 ids.update(active.tobytes())
             if is_decode and len(history) == 32:
                 decode.append(expected)
+                # Use only intervals starting at an actual full-batch decode forward.
+                if i + 1 < len(trial.timestamps):
+                    intervals.append(trial.timestamps[i + 1] - trial.timestamps[i])
             elif not is_decode:
                 prefill.append(expected)
         if next(audit, None) is not None:
@@ -590,6 +628,8 @@ class TrialWorker:
             schedule=schedule.hexdigest(),
             ids=ids.hexdigest(),
             active=decode,
+            intervals_ns=intervals,
+            windows=trial.windows,
             prefill=prefill,
             hits=trial.hits,
             steps=trial.decode_steps,
@@ -652,7 +692,7 @@ class TrialWorker:
     def kvpp_trial_start_trace(self):
         self._kvpp_trial.trace = []
 
-    def kvpp_trial_profiler(self, directory, offline=False):
+    def kvpp_trial_profiler(self, directory, offline=False, mark_probe=True):
         """Capture one isolated request on each worker, including the prefetch thread."""
         import torch_npu
 
@@ -688,7 +728,7 @@ class TrialWorker:
         self._trial_hooks = scheduler.wait_for_layer, trial.original.prefetch, probe
         scheduler.wait_for_layer = marked("WaitForLayer", scheduler.wait_for_layer)
         trial.original.prefetch = marked("FullPrefetch", trial.original.prefetch)
-        if probe is not None:
+        if mark_probe and probe is not None:
             self.model_runner.kvpp.batch_probe = marked("PrepareActiveBlocks", probe)
         trial.tracing = True
         self._trial_profiler.start()

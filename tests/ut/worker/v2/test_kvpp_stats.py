@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -8,8 +12,9 @@ import torch
 
 from tools.profiling.kvpp_abc import ABLATIONS, stream
 from tools.profiling.kvpp_d1 import allowed_ids, idle_pairs, run_group, run_modes
-from tools.profiling.kvpp_long import stream_batch
+from tools.profiling.kvpp_long import digest, worker_stats
 from tools.profiling.kvpp_mirror import clock_summary, select_scatter
+from tools.profiling.kvpp_service import observe, ordered_outputs, read_metrics
 from tools.profiling.kvpp_trial import (
     TrialBlockMirror,
     TrialTransport,
@@ -111,7 +116,7 @@ class TestKVPPStats(TestCase):
             block_sizes=[128], num_blocks=SimpleNamespace(np=np.zeros((1, 32))), append_block_ids=Mock()
         )
         t.mirror = TrialBlockMirror(tables, 1032)
-        t.mirror.writes, t.schedule = [], []
+        t.mirror.writes, t.schedule, t.timestamps, t.windows = [], [], [], {}
         for i in range(32):
             start = i * 1032 + 1
             tables.append_block_ids(i, (list(range(start, start + 1032)),), True)
@@ -145,28 +150,90 @@ class TestKVPPStats(TestCase):
         self.assertEqual(result["active"], [32800, 32800, 32801, 32801])
         self.assertEqual((result["hits"], result["steps"]), (1, 4))
 
-    def test_long_burst_counts_only_overlapping_decode_and_checks_history_boundary(self):
-        def event(i, token, end=False):
-            return SimpleNamespace(request_id=str(i), outputs=[SimpleNamespace(token_ids=[token])], finished=end)
+    def test_long_service_stream_preserves_deltas(self):
+        async def stream_events():
+            for i in range(3):
+                yield SimpleNamespace(
+                    prompt_token_ids=[7, 2],
+                    num_cached_tokens=0,
+                    outputs=[SimpleNamespace(token_ids=[i])],
+                    finished=i == 2,
+                )
 
-        engine = Mock()
-        batch = [{"prompt_token_ids": [5] * 128}] * 2
-        engine.has_unfinished_requests.side_effect = [True] * 4 + [False]
-        engine.step.side_effect = [
-            [event(0, 1)],
-            [event(0, 2), event(1, 4)],
-            [event(0, 3, True), event(1, 5)],
-            [event(1, 6, True)],
-        ]
-        with patch("tools.profiling.kvpp_long.perf_counter", side_effect=[0, 1, 2, 2.5, 4, 4]):
-            tokens, active, stats = stream_batch(engine, batch, SimpleNamespace(max_tokens=3))
-        self.assertEqual(tokens, [[1, 2, 3], [4, 5, 6]])
-        self.assertEqual(active, [3])
-        self.assertEqual((stats["qps"], stats["c32_tps"], stats["ttft_ms"][0]), (0.5, 4, 1500))
-        engine.has_unfinished_requests.side_effect = [True] * 4 + [False]
-        engine.step.side_effect = [[event(0, 1)], [event(0, 2, True)], [event(1, 1)], [event(1, 2, True)]]
+        replies = []
+
+        async def consume():
+            return [e.outputs[0].token_ids async for e in observe(stream_events, replies)()]
+
+        self.assertEqual(asyncio.run(consume()), [[0], [1], [2]])
+        self.assertEqual(replies, [([7, 2], [0, 1, 2], 0)])
+
+    def test_long_service_matches_outputs_by_prompt_and_checks_lengths(self):
+        with patch.multiple("tools.profiling.kvpp_service", CONCURRENCY=2, INPUT=2, OUTPUT=1):
+            keys = [digest([1, 2]), digest([3, 4])]
+            replies = [([3, 4], [5], 0), ([1, 2], [6], None)]
+            self.assertEqual(ordered_outputs(keys, replies), [[6], [5]])
+            with self.assertRaisesRegex(RuntimeError, "Duplicate"):
+                ordered_outputs(keys, [replies[1]] * 2)
+            with self.assertRaisesRegex(RuntimeError, "lengths"):
+                ordered_outputs(keys, [replies[1], ([3], [5], 0)])
+
+    def test_aisbench_totals_and_percentiles(self):
+        summary = {
+            "Success Requests": 32,
+            "Failed Requests": 0,
+            "Total Input Tokens": 4194304,
+            "Total Generated Tokens": 32768,
+            "Benchmark Duration": "400000 ms",
+            "Output Token Throughput": "81.92 token/s",
+        }
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            result = directory / "burst.json"
+            result.write_text(json.dumps({key: {"total": val} for key, val in summary.items()}))
+            (directory / "burst.csv").write_text(
+                "Performance Parameters,Stage,Median,P95\nTTFT,total,500 ms,600 ms\n"
+                "TPOT,total,12 ms,13 ms\nITL,total,13 ms,14 ms\n"
+            )
+            stats = read_metrics(directory)
+            self.assertEqual((stats["qps"], stats["ttft_ms"], stats["itl_p95_ms"]), (0.08, [500, 600], 14))
+            result.write_text(result.read_text().replace("4194304", "4194303"))
+            with self.assertRaisesRegex(RuntimeError, "prompt length"):
+                read_metrics(directory)
+
+    def test_long_rank_audit_separates_clocks_from_schedules(self):
+        peer = dict(schedule="a", active=[32768, 32800], prefill=[1024], hits=1, steps=2, windows={})
+
+        def peers(**other):
+            return [dict(peer, intervals_ns=[10000000]), {**peer, "intervals_ns": [11000000], **other}]
+
+        result = worker_stats(peers(), 36864, True, False)
+        self.assertEqual(result["c32_tps"], 3200)
+        with self.assertRaisesRegex(RuntimeError, "Rank disagreement"):
+            worker_stats(peers(schedule="b"), 36864, True, False)
+        with self.assertRaisesRegex(RuntimeError, "Incomplete trace"):
+            worker_stats(peers(), 36864, True, True)
+        peer["active"] = []
         with self.assertRaisesRegex(RuntimeError, "No simultaneous decode"):
-            stream_batch(engine, batch, SimpleNamespace(max_tokens=2))
+            worker_stats(peers(), 36864, True, False)
+
+    def test_long_profiler_only_captures_two_windows(self):
+        trial = SimpleNamespace(windows={}, record_batch=Mock())
+        runtime = SimpleNamespace()
+        worker = SimpleNamespace(
+            _kvpp_trial=trial, model_runner=SimpleNamespace(kvpp=runtime), kvpp_trial_profiler=Mock()
+        )
+        TrialWorker.kvpp_long_windows(worker, "root")
+        for n, prefill, steps in [(1, True, 3), (16, True, 11), (31, False, 4), (32, False, 12)]:
+            batch = SimpleNamespace(num_reqs=n, is_prefilling_np=np.full(n, prefill))
+            for _ in range(steps):
+                runtime.batch_probe(batch, ())
+        self.assertEqual(trial.record_batch.call_count, 30)
+        self.assertEqual(trial.windows, {"prefill": 8, "decode": 8})
+        self.assertEqual(
+            [c.args[0] for c in worker.kvpp_trial_profiler.call_args_list],
+            [str(Path("root/prefill")), None, str(Path("root/decode")), None],
+        )
 
     def test_mirror_first_still_compares_tokens_against_full(self):
         rows = [dict(case=dict(trace=None, outputs=[[token]])) for token in (3, 8)]
