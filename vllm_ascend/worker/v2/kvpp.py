@@ -70,9 +70,13 @@ class KVPPRuntime:
         if not plan.layer_owner_ranks:
             return cls()
         views: dict[str, list[torch.Tensor]] | None = None
+        packed_blocks = 0
         if config.active_block_broadcast:
             if not hasattr(block_tables, "kvpp_blocks") or len(kv_cache_config.kv_cache_groups) != 1:
                 raise ValueError("Active KVPP broadcast requires a single full-attention block table.")
+            if plan.max_active_blocks is None:
+                raise ValueError("Active KVPP broadcast requires a workspace budget.")
+            packed_blocks = min(kv_cache_config.num_blocks, plan.max_active_blocks)
             views = {}
         layer_buffers = {}
         for name, bundle in plan.layer_bundles.items():
@@ -94,9 +98,10 @@ class KVPPRuntime:
                 kv_cache_config.kv_cache_groups[0].block_size,
                 kv_cache_config.num_blocks,
                 block_tables.device,
+                packed_blocks,
             )
         scheduler = KVPPScheduler(
-            transport=BroadcastKVPPTransport(group, plan.layer_owner_ranks, layer_buffers, views),
+            transport=BroadcastKVPPTransport(group, plan.layer_owner_ranks, layer_buffers, views, packed_blocks),
             attention_layer_names=tuple(layer_buffers),
             layerwise=_uses_layerwise_store(vllm_config.kv_transfer_config),
         )

@@ -15,7 +15,7 @@ def batch(rows, history):
 
 class TestKVPPBlockTable(TestCase):
     def setUp(self):
-        self.table = KVPPBlockTable((3, 4), 128, 10, torch.device("cpu"))
+        self.table = KVPPBlockTable((3, 4), 128, 10, torch.device("cpu"), packed_blocks=4)
         self.table.update(0, 3, [7, 2, 9], True, False)
         self.table.update(2, 3, [7, 2, 5], True, False)
 
@@ -45,6 +45,12 @@ class TestKVPPBlockTable(TestCase):
         for row, length in ((0, 129), (0, -1), (0, 513), (1, 1), (2, 1), (-1, 1)):
             with self.subTest(row=row, length=length), self.assertRaises(ValueError):
                 self.table.select(batch([row], [length]))
+
+    def test_workspace_limits_count_without_limiting_physical_ids(self):
+        self.assertEqual(self.table.select(batch([0, 2], [257, 257])).tolist(), [2, 5, 7, 9])
+        self.table.update(1, 1, [8], True, False)
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            self.table.select(batch([0, 1, 2], [257, 1, 257]))
 
 
 class TestKVPPBlockViews(TestCase):

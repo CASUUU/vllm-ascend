@@ -61,17 +61,24 @@ class TestKVPPLayout(TestCase):
                 with self.subTest(tp=tp, rank=rank, available=available):
                     self.assertEqual(plan.get_num_blocks(available), blocks)
 
-    def test_active_workspace_costs_one_bundle_and_one_index_per_block(self):
-        config = make_kvpp_config(2)
+    def test_active_workspace_stops_growing_at_global_batch_limit(self):
+        config = make_kvpp_config(tp=1, pcp=2)
         config.additional_config["kvpp_active_block_broadcast"] = True
+        config.scheduler_config = SimpleNamespace(max_num_seqs=2)
+        config.model_config.max_model_len = 3
         name = layer_name(9)
         specs = {name: make_kvpp_specs()[name]}
         for rank in (0, 1):
             plan = placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), rank)
-            # Two alternating scratch buffers, one packed buffer and a persistent copy on the owner.
-            cost = (3 + int(rank == 0)) * specs[name].page_size_bytes + 8
-            self.assertEqual(plan.get_num_blocks(4 * cost - 1), 3)
-            self.assertEqual(plan.get_num_blocks(4 * cost), 4)
+            # Each request has its own partial tail. PCP ranks use the global batch.
+            self.assertEqual(plan.max_active_blocks, 4)
+            page = specs[name].page_size_bytes
+            base = (2 + int(rank == 0)) * page
+            for blocks in (1, 3, 4, 5, 100):
+                with self.subTest(rank=rank, blocks=blocks):
+                    budget = blocks * base + min(blocks, 4) * (page + 8)
+                    self.assertEqual(plan.get_num_blocks(budget - 1), blocks - 1)
+                    self.assertEqual(plan.get_num_blocks(budget), blocks)
 
     def test_incompatible_groups_rejected_before_allocation(self):
         for invalid in (

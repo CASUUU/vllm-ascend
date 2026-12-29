@@ -16,6 +16,7 @@ class BroadcastKVPPTransport:
         layer_owner_ranks: dict[str, int],
         layer_buffers: dict[str, torch.Tensor],
         block_views: dict[str, list[torch.Tensor]] | None = None,
+        packed_blocks: int = 0,
     ) -> None:
         self._device_group = kvpp_group.device_group
         self._owner_global_ranks = {name: kvpp_group.ranks[owner] for name, owner in layer_owner_ranks.items()}
@@ -27,8 +28,9 @@ class BroadcastKVPPTransport:
             self._widths = {name: sum(view.shape[1] for view in views) for name, views in block_views.items()}
             # Only one layer prefetch is in flight. Reuse its workspace after
             # the transfer stream has finished reading or restoring the rows.
-            largest = max(layer_buffers.values(), key=lambda buf: buf.numel())
-            self._packed = torch.empty_like(largest)
+            if packed_blocks <= 0:
+                raise ValueError("Active KVPP broadcast requires a positive workspace size.")
+            self._packed = next(iter(layer_buffers.values())).new_empty((packed_blocks * max(self._widths.values()),))
 
     def _broadcast(self, payload: torch.Tensor, owner: int) -> None:
         work = dist.broadcast(payload, src=owner, group=self._device_group, async_op=True)

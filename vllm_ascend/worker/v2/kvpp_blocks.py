@@ -9,10 +9,13 @@ import torch
 class KVPPBlockTable:
     """Mirror the single full-attention group without reading the device table back."""
 
-    def __init__(self, shape: tuple[int, int], block_size: int, capacity: int, device: torch.device) -> None:
+    def __init__(
+        self, shape: tuple[int, int], block_size: int, capacity: int, device: torch.device, packed_blocks: int
+    ) -> None:
         self._rows = np.zeros(shape, dtype=np.int64)
         self._block_size = block_size
-        self._ids = torch.empty(capacity, dtype=torch.long, device=device)
+        self._capacity = capacity
+        self._ids = torch.empty(packed_blocks, dtype=torch.long, device=device)
         self._key: tuple[bytes, bytes] | None = None
         self._count = 0
 
@@ -44,8 +47,10 @@ class KVPPBlockTable:
         # union also makes the wire order independent of local batch ordering.
         valid = np.arange(width) < counts[:, None]
         ids = np.unique(self._rows[rows, :width][valid])
-        if ids.size and (ids[0] <= 0 or ids[-1] >= self._ids.numel()):
+        if ids.size and (ids[0] <= 0 or ids[-1] >= self._capacity):
             raise ValueError("KVPP history contains a null or out-of-range physical block.")
+        if ids.size > self._ids.numel():
+            raise ValueError("KVPP history exceeds the planned active block workspace.")
         self._ids[: ids.size].copy_(torch.from_numpy(ids))
         self._count = ids.size
         self._key = key

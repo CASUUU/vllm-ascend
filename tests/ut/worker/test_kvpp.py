@@ -179,6 +179,8 @@ class TestKVPPRuntime(TestCase):
     def test_active_broadcast_uses_staged_assignments_and_skips_warmup(self):
         config = make_kvpp_config(2)
         config.additional_config["kvpp_active_block_broadcast"] = True
+        config.scheduler_config = SimpleNamespace(max_num_seqs=1)
+        config.model_config.max_model_len = 4
         name = layer_name(9)
         specs = {name: make_kvpp_specs()[name]}
         plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), 0)
@@ -196,6 +198,8 @@ class TestKVPPRuntime(TestCase):
             kv_caches={name: (raw,)},
             block_tables=tables,
         )
+        self.assertEqual(runtime.scheduler.transport._packed.numel(), 2 * specs[name].page_size_bytes)
+        self.assertEqual(tables.kvpp_blocks._ids.numel(), 2)
         batch = SimpleNamespace(num_reqs=1, idx_mapping_np=np.array([1]), num_computed_tokens_np=np.array([3]))
         tables.redirect_writes_to_null_block = True
         tables.append_block_ids(1, ([3, 1],), overwrite=True)

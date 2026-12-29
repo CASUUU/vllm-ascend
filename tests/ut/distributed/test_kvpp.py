@@ -21,7 +21,8 @@ class TestBroadcastKVPPTransport(TestCase):
         def transport(rank, raw):
             group = SimpleNamespace(ranks=ranks, rank_in_group=rank, device_group=device_group)
             planes = [raw[:16].view(4, 4), raw[16:].view(4, 2)]
-            result = kvpp.BroadcastKVPPTransport(group, {"k": 1}, {"k": raw}, {"k": planes})
+            result = kvpp.BroadcastKVPPTransport(group, {"k": 1}, {"k": raw}, {"k": planes}, packed_blocks=2)
+            self.assertEqual(result._packed.numel(), 12)
             result.block_ids = ids
             return result
 
