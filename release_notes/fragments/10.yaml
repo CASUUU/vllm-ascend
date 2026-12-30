@@ -1,0 +1,6 @@
+pr: 10
+entries:
+  - category: performance
+    text: >-
+      HiSparse Decode now reuses KV page ranges across layers during Mooncake Pull when the layers share a token-fused page mapping.
+      This reduces CPU work before the transfer without changing the amount of KV data read.
