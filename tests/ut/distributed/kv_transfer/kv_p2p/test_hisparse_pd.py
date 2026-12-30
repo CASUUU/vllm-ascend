@@ -195,6 +195,49 @@ def test_pull_coalesces_only_byte_contiguous_host_pages(local_stride, remote_str
         assert lengths == [6] * 5
 
 
+def test_pull_reuses_host_ranges_without_sharing_layer_addresses():
+    thread, remote = pull_layout()
+    thread.group_indices = [0] * 5
+    thread.layer_names = [f"attention.{i}" for i in range(5)]
+    thread.kv_caches_base_addr = [[100], [200], [300], [400], [500]]
+    thread.block_lens = [[6]] * 5
+    thread.block_strides = [[6], [6], [8], [6], [6]]
+    remote.block_lens = [[6]] * 5
+    remote.block_strides = [[6], [6], [6], [10], [6]]
+    remote.block_shapes = [[(1, 2, 3)]] * 5
+    peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    peer.kv_caches_base_addr = [[1000], [2000], [3000], [4000], [5000]]
+    local_ids, remote_ids = [1, 2, 4], [3, 4, 6]
+    entries = {(i, i): [("r", local_ids, remote_ids)] for i in range(4)}
+    # The same request can have a different remote mapping in another layer.
+    entries[4, 4] = [("r", local_ids, [7, 8, 9])]
+    local: list[npt.NDArray[np.uint64]] = []
+    sources: list[npt.NDArray[np.uint64]] = []
+    sizes: list[npt.NDArray[np.uint64]] = []
+
+    with patch(
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd._contiguous_page_ranges",
+        wraps=_contiguous_page_ranges,
+    ) as coalesce:
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, entries, remote, local, sources, sizes)
+
+    assert coalesce.call_count == 2
+    assert list(zip(*_flatten_chunks(local, sources, sizes), strict=True)) == [
+        (106, 1018, 12),
+        (124, 1036, 6),
+        (206, 2018, 12),
+        (224, 2036, 6),
+        (308, 3018, 6),
+        (316, 3024, 6),
+        (332, 3036, 6),
+        (406, 4030, 6),
+        (412, 4040, 6),
+        (424, 4060, 6),
+        (506, 5042, 12),
+        (524, 5054, 6),
+    ]
+
+
 def test_pull_coalesces_matching_descending_host_pages():
     thread, remote = pull_layout()
     thread.block_strides = [[6]]

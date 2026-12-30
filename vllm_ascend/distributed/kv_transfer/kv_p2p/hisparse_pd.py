@@ -414,6 +414,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             return None
 
         pages_to_reorder: dict[int, _HostPageLayout] = {}
+        host_ranges: dict[
+            tuple[int, int, bool],
+            tuple[tuple[np.ndarray, np.ndarray, np.ndarray], dict[tuple[str, tuple[str, bool] | None, int], Any]],
+        ] = {}
         for (local_index, remote_index), entries in host_layers.items():
             self._append_host_layer_reads(
                 spec,
@@ -426,6 +430,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 remote_chunks=dst_list,
                 length_chunks=length_list,
                 pages_to_reorder=pages_to_reorder,
+                host_ranges=host_ranges,
             )
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
 
@@ -442,6 +447,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         remote_chunks,
         length_chunks,
         pages_to_reorder,
+        host_ranges,
     ):
         row_bytes, components = self._host_pull_components(
             spec, local_index, remote_index, remote_bases, remote_metadata
@@ -450,41 +456,41 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
         page_bytes = spec.block_size * row_bytes
-        can_coalesce = (
-            component_layout is _MLAComponentLayout.TOKEN_FUSED
-            and local_stride == components[0].region.block_stride_bytes == page_bytes
-        )
-        if can_coalesce:
-            remote_region = components[0].region
-            for _, local_blocks, remote_blocks in entries:
-                if len(local_blocks) != len(remote_blocks):
-                    raise ValueError("HiSparse Pull requires matching local and remote block counts")
-                if not local_blocks:
-                    continue
-                self._append_block_transfer_addresses(
-                    _contiguous_page_ranges(local_blocks, remote_blocks),
-                    local_base,
-                    remote_region.base_addr,
-                    local_stride,
-                    remote_region.block_stride_bytes,
-                    page_bytes,
-                    local_chunks,
-                    remote_chunks,
-                    length_chunks,
-                )
-            return
-
         local_dsts: list[int] = []
         remote_srcs: list[int] = []
         lengths: list[int] = []
         match component_layout:
             case _MLAComponentLayout.TOKEN_FUSED:
                 remote_region = components[0].region
+                can_coalesce = local_stride == remote_region.block_stride_bytes == page_bytes
                 for _, local_blocks, remote_blocks in entries:
-                    for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
-                        local_dsts.append(local_base + local_block * local_stride)
-                        remote_srcs.append(remote_region.block_addr(remote_block))
-                        lengths.append(page_bytes)
+                    if len(local_blocks) != len(remote_blocks):
+                        raise ValueError("HiSparse Pull requires matching local and remote block counts")
+                    if not local_blocks:
+                        continue
+                    # The transfer bucket keeps both ID lists alive and shares them across layers.
+                    # Cache page offsets only within this call. Layer bases can differ.
+                    key = (id(local_blocks), id(remote_blocks), can_coalesce)
+                    if key not in host_ranges:
+                        ranges = (
+                            _contiguous_page_ranges(local_blocks, remote_blocks)
+                            if can_coalesce
+                            else self._prepare_block_transfer_ranges(local_blocks, remote_blocks, coalesce=False)
+                        )
+                        host_ranges[key] = (ranges, {})
+                    ranges, offsets = host_ranges[key]
+                    self._append_block_transfer_addresses(
+                        ranges,
+                        local_base,
+                        remote_region.base_addr,
+                        local_stride,
+                        remote_region.block_stride_bytes,
+                        page_bytes,
+                        local_chunks,
+                        remote_chunks,
+                        length_chunks,
+                        address_components_cache=offsets,
+                    )
             case _MLAComponentLayout.COMPONENT_MAJOR:
                 heads = spec.num_kv_heads
                 reorder_params = _HostPageLayout(
