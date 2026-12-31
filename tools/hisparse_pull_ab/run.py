@@ -11,9 +11,51 @@ from itertools import product
 from pathlib import Path
 from threading import Barrier
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 GRID = tuple(product((4096, 32768), (1, 8, 16, 32), ("cold", "half", "full")))
+PRIMARY = (32768, 32, "cold")
+CONTROL = (4096, 8, "cold")
 OUTPUT = 128
+
+
+def deployments(mode):
+    """A missing round means all quick repetitions share one serving process."""
+    if mode == "quick":
+        for phase, arms in (("probe", "AB"), ("clean", "BA")):
+            for arm in arms:
+                yield phase, arm, None
+    else:
+        for phase in ("probe", "clean"):
+            for num in range(1, 6):
+                for arm in "AB" if num % 2 else "BA":
+                    yield phase, arm, num
+
+
+def cases(phase, num):
+    if num is not None:
+        return [(num, key) for key in GRID]
+    if phase == "probe":
+        return [(1, PRIMARY), (2, PRIMARY)]
+    return [(1, PRIMARY), (2, PRIMARY), (3, PRIMARY), (1, CONTROL)]
+
+
+def result_file(path, phase, arm, num):
+    prefix = f"quick-{phase}" if num is None else f"{phase}-{num}"
+    return path / f"{prefix}-{arm}.jsonl"
+
+
+def show_plan(mode):
+    requests = 0
+    for step, (phase, arm, num) in enumerate(deployments(mode), 1):
+        waves = cases(phase, num)
+        count = sum(key[1] for _, key in waves)
+        requests += count
+        flags = f"--mode {mode} --phase {phase} --arm {arm}"
+        if num is not None:
+            flags += f" --round {num}"
+        print(f"{step:2}  {flags}  ({len(waves)} waves, {count} requests)")
+    print(f"{mode} total {requests} measured requests, excluding warmups and primers")
 
 
 def digest(data):
@@ -40,9 +82,12 @@ def payload(model, tag, length, maximum):
     ).encode()
 
 
-def request(url, body, rid, barrier, length, maximum):
-    req = Request(url, body, {"Content-Type": "application/json", "X-Request-Id": rid})
+def request(url, body, rid, barrier, length, maximum, salt):
+    # Hash the common workload before isolating the persistent P cache between deployments.
     result = dict(id=rid, input_hash=digest(body))
+    if salt:
+        body = json.dumps(dict(json.loads(body), cache_salt=salt)).encode()
+    req = Request(url, body, {"Content-Type": "application/json", "X-Request-Id": rid})
     ids, arrivals, backends = [], [], set()
     done = False
     usage, finish = {}, None
@@ -93,7 +138,7 @@ def wave(args, tag, length, count, maximum, label):
     bodies = [payload(args.model, f"{tag}-{i}", length, maximum) for i in range(count)]
     with ThreadPoolExecutor(count) as pool:
         jobs = [
-            pool.submit(request, args.url, body, f"{tag}-{label}-{i}", barrier, length, maximum)
+            pool.submit(request, args.url, body, f"{tag}-{label}-{i}", barrier, length, maximum, args.salt)
             for i, body in enumerate(bodies)
         ]
         return [job.result() for job in jobs]
@@ -120,13 +165,15 @@ def check(rows):
 
 def run(args):
     args.out.mkdir(parents=True, exist_ok=True)
-    prefix = f"{args.phase}-{args.round}"
-    target = args.out / f"{prefix}-{args.arm}.jsonl"
+    args.salt = uuid4().hex if args.mode == "quick" else None
+    target = result_file(args.out, args.phase, args.arm, args.round)
     with target.open("x", encoding="utf-8") as stream:
         for n in (4096, 32768):
-            check(wave(args, f"{prefix}-warm-{n}", n, 1, OUTPUT, "warm"))
-        for length, count, cache in GRID:
-            tag = f"{prefix}-{length}-{count}-{cache}"
+            check(wave(args, f"{args.phase}-{args.round}-warm-{n}", n, 1, OUTPUT, "warm"))
+        for num, (length, count, cache) in cases(args.phase, args.round):
+            tag = f"{args.phase}-{num}-{length}-{count}-{cache}"
+            if args.mode == "quick":
+                tag = f"quick-{tag}"
             if cache != "cold":
                 prime = length // 2 if cache == "half" else length
                 check(wave(args, tag, prime, count, 8, "prime"))
@@ -137,7 +184,14 @@ def run(args):
             trace = list(events(args.decode_log, d, {"HSPREP": 8, "HSRX": 5}))
             trace.extend(events(args.proxy_log, p, {"HSPD": 2}))
             cell = dict(
-                phase=args.phase, arm=args.arm, round=args.round, key=[length, count, cache], rows=rows, trace=trace
+                phase=args.phase,
+                arm=args.arm,
+                round=num,
+                key=[length, count, cache],
+                rows=rows,
+                trace=trace,
+                mode=args.mode,
+                cache_salt=args.salt,
             )
             print(json.dumps(cell), file=stream, flush=True)
             check(rows)
@@ -156,12 +210,24 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phase", choices=["probe", "clean"], required=True)
-    parser.add_argument("--arm", choices=["A", "B"], required=True)
-    parser.add_argument("--round", type=int, choices=range(1, 6), required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--decode-log", type=Path, required=True)
-    parser.add_argument("--proxy-log", type=Path, required=True)
+    parser.add_argument("--mode", choices=("quick", "full"), default="quick")
+    parser.add_argument(
+        "--plan", action="store_true", help="Print activation order and counts without sending requests"
+    )
+    parser.add_argument("--phase", choices=["probe", "clean"])
+    parser.add_argument("--arm", choices=["A", "B"])
+    parser.add_argument("--round", type=int, choices=range(1, 6), help="Full mode only")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--decode-log", type=Path)
+    parser.add_argument("--proxy-log", type=Path)
     parser.add_argument("--model", default="glm-ab")
     parser.add_argument("--url", default="http://127.0.0.1:8000/v1/completions")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.plan:
+        show_plan(args.mode)
+        raise SystemExit
+    if not all((args.phase, args.arm, args.out, args.decode_log, args.proxy_log)):
+        parser.error("Supply --phase, --arm, --out, --decode-log and --proxy-log")
+    if (args.mode == "quick") != (args.round is None):
+        parser.error("Omit --round for quick mode. Supply --round 1 through 5 for --mode full.")
+    run(args)

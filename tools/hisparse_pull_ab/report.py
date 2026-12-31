@@ -4,15 +4,11 @@
 import argparse
 import json
 from collections import defaultdict
-from itertools import product
 from math import ceil
 from pathlib import Path
 from statistics import median
 
-from run import GRID, OUTPUT
-
-PRIMARY = (32768, 32, "cold")
-ROUNDS = range(1, 6)
+from run import CONTROL, OUTPUT, PRIMARY, cases, deployments, result_file
 
 
 def stats(values):
@@ -31,6 +27,8 @@ def summarize(cell):
     if cell["phase"] == "clean":
         if cell["trace"]:
             raise ValueError("Unexpected probes on clean arm")
+        if cell.get("mode") == "quick":
+            metrics["p_cached"] = [(r["usage"].get("prompt_tokens_details") or {}).get("cached_tokens") for r in rows]
         return metrics
 
     prep, recv, pd = [], defaultdict(list), []
@@ -64,46 +62,56 @@ def summarize(cell):
     return metrics
 
 
-def load(path, phase, num, arm):
-    file = path / f"{phase}-{num}-{arm}.jsonl"
+def load(path, mode, phase, num, arm):
+    file = result_file(path, phase, arm, num)
     cells = [json.loads(line) for line in file.read_text(encoding="utf-8").splitlines()]
-    if [tuple(c["key"]) for c in cells] != list(GRID):
+    if [(c["round"], tuple(c["key"])) for c in cells] != cases(phase, num):
         raise ValueError(f"Unexpected grid in {file.name}")
-    if any((c["phase"], c["round"], c["arm"]) != (phase, num, arm) for c in cells):
+    if any((c.get("mode", "full"), c["phase"], c["arm"]) != (mode, phase, arm) for c in cells):
         raise ValueError(f"Mislabeled file {file.name}")
+    if mode == "quick" and (not cells[0].get("cache_salt") or len({c["cache_salt"] for c in cells}) != 1):
+        raise ValueError(f"Missing or mixed deployment salts in {file.name}")
     return cells
 
 
-def compare(path):
+def compare(path, mode):
     data = defaultdict(list)
     differences = 0
     warnings = []
-    for phase, num in product(("probe", "clean"), ROUNDS):
-        left, right = (load(path, phase, num, arm) for arm in "AB")
-        for key, a, b in zip(GRID, left, right, strict=True):
+    for phase, arm, deployment in deployments(mode):
+        if arm != "A":
+            continue
+        left, right = (load(path, mode, phase, deployment, side) for side in "AB")
+        if mode == "quick" and left[0]["cache_salt"] == right[0]["cache_salt"]:
+            raise ValueError(f"Shared P cache salt across {phase} arms")
+        for (num, key), a, b in zip(cases(phase, deployment), left, right, strict=True):
             for x, y in zip(a["rows"], b["rows"], strict=True):
                 if (x["id"], x["input_hash"]) != (y["id"], y["input_hash"]):
                     raise ValueError("Input mismatch")
                 differences += x["tokens"] != y["tokens"]
             ma, mb = summarize(a), summarize(b)
             data[phase, key].append((ma, mb))
+            if mode == "quick" and any(n != 0 for m in (ma, mb) for n in m["p_cached"] + m.get("d_cached", [])):
+                warnings.append((phase, num, key, "cold cache unverified or hit"))
             if phase == "probe":
                 if any(ma[k] != mb[k] for k in ("shape", "p_cached", "d_cached", "ranges")):
                     warnings.append((num, key, "layout or cache mismatch"))
                 length, _, cache = key
                 target = {"cold": 0, "half": length // 2, "full": length}[cache]
                 for m in (ma, mb):
-                    if any(n < 0 or abs(n - target) > 128 for n in m["p_cached"] + m["d_cached"]):
+                    if mode == "full" and any(n < 0 or abs(n - target) > 128 for n in m["p_cached"] + m["d_cached"]):
                         warnings.append((num, key, "cache state missing or off target"))
                     if cache != "full" and m["pairs"] <= m["unique"]:
                         warnings.append((num, key, "no reuse"))
     return data, differences, warnings
 
 
-def report(path, short=False):
-    data, differences, warnings = compare(path)
+def report(path, short=False, mode="quick"):
+    data, differences, warnings = compare(path, mode)
     regressions = []
-    for key in GRID:
+    for phase, key in data:
+        if phase != "clean":
+            continue
         for field in ("ttft", "gap", "tpot", "rps"):
             deltas = []
             for a, b in data["clean", key]:
@@ -114,9 +122,15 @@ def report(path, short=False):
                         raise ValueError("Coalesced token frames. Check streaming settings.")
                     delta = b[field][1] / a[field][1] - 1
                 deltas.append(delta)
-            if sum(d > 0.05 for d in deltas) >= 4:
+            if mode == "quick" and key == CONTROL:
+                if deltas[0] > 0.05:
+                    warnings.append((key, field, "single control slowdown", deltas[0]))
+            elif sum(d > 0.05 for d in deltas) >= (2 if mode == "quick" else 4):
                 regressions.append((key, field, median(deltas)))
     details = dict(
+        mode=mode,
+        paired_waves=sum(len(pairs) for pairs in data.values()),
+        measured_requests=sum(2 * key[1] * len(pairs) for (_, key), pairs in data.items()),
         token_mismatches=differences,
         warnings=warnings,
         regressions=regressions,
@@ -133,8 +147,9 @@ def report(path, short=False):
     probe = data["probe", PRIMARY]
     gain = median(100 * (1 - b["prep"][0] / a["prep"][0]) for a, b in probe)
     wins = sum(b["prep"][1] < a["prep"][1] for a, b in probe)
-    status = "CHECK" if differences or warnings or regressions or gain < 30 or wins < 4 else "REVIEW"
-    print(f"{status} diff{differences} warn{len(warnings)} reg{len(regressions)}")
+    min_wins = 2 if mode == "quick" else 4
+    status = "CHECK" if differences or warnings or regressions or gain < 30 or wins < min_wins else "REVIEW"
+    print(f"{mode.upper()} {status} diff{differences} warn{len(warnings)} reg{len(regressions)}")
     if short:
 
         def change(phase, field, idx=1):
@@ -144,12 +159,13 @@ def report(path, short=False):
             return round(median(100 * (get(b) / get(a) - 1) for a, b in data[phase, PRIMARY]))
 
         print(
-            f"PRE {pair('probe', 'prep')} {gain:.0f}% {wins}/5 PD {change('probe', 'pd')} RX {change('probe', 'wait')}"
+            f"PRE {pair('probe', 'prep')} {gain:.0f}% {wins}/{len(probe)} "
+            f"PD {change('probe', 'pd')} RX {change('probe', 'wait')}"
         )
         print(f"TTFT {pair('clean', 'ttft')} {pair('clean', 'ttft', 1)}")
         print(f"GAP {change('clean', 'gap')} TPOT {change('clean', 'tpot')} RPS {change('clean', 'rps')}")
         return
-    print(f"PRE {pair('probe', 'prep')} {pair('probe', 'prep', 1)} {gain:.0f}% {wins}/5")
+    print(f"PRE {pair('probe', 'prep')} {pair('probe', 'prep', 1)} {gain:.0f}% {wins}/{len(probe)}")
     print(f"PD {pair('probe', 'pd', 1)} RX {pair('probe', 'wait', 1)}")
     print(f"TTFT {pair('clean', 'ttft')} {pair('clean', 'ttft', 1)}")
     print(f"GAP {pair('clean', 'gap', 1)} TPOT {pair('clean', 'tpot', 1)} RPS {pair('clean', 'rps')}")
@@ -159,5 +175,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--short", action="store_true")
+    parser.add_argument("--mode", choices=("quick", "full"), default="quick")
     args = parser.parse_args()
-    report(args.out, args.short)
+    report(args.out, args.short, args.mode)
